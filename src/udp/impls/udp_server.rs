@@ -1,3 +1,4 @@
+use crate::config::enums::cluster_mode::ClusterMode;
 use crate::config::enums::udp_receive_method::UdpReceiveMethod;
 use crate::config::structs::udp_trackers_config::UdpTrackersConfig;
 use crate::stats::enums::stats_event::StatsEvent;
@@ -96,12 +97,28 @@ impl UdpServer {
         };
         #[cfg(not(windows))]
         let use_rio = false;
+        #[cfg(target_os = "linux")]
+        let use_io_uring = receive_method == UdpReceiveMethod::io_uring && {
+            let available = crate::udp::impls::io_uring_recv::is_available();
+            if !available {
+                log::warn!("[UDP] io_uring requested but unavailable (kernel/seccomp); falling back to recvmmsg");
+            }
+            available
+        };
+        #[cfg(not(target_os = "linux"))]
+        let use_io_uring = { let _ = receive_method; false };
+        let inline = !use_rio && !use_io_uring && tracker.config.tracker_config.cluster != ClusterMode::slave;
 
+        // Answering in the receive loops makes them the workers: one socket (and loop) each.
+        let socket_count = if inline { config.worker_threads } else { config.udp_threads };
         let sockets = if use_rio {
             Vec::new()
         } else {
-            Self::build_sockets(bind_address, config.udp_threads, config.receive_buffer_size, config.send_buffer_size, config.reuse_address)?
+            Self::build_sockets(bind_address, socket_count, config.receive_buffer_size, config.send_buffer_size, config.reuse_address)?
         };
+        if let Some(socket) = sockets.first() {
+            Self::warn_if_recv_buffer_capped(socket, config.receive_buffer_size);
+        }
         Ok(UdpServer {
             sockets,
             bind_address,
@@ -114,7 +131,8 @@ impl UdpServer {
             use_payload_ip: config.use_payload_ip,
             simple_proxy_protocol: config.simple_proxy_protocol,
             proxy_addrs: Arc::new(config.proxy_addresses.clone()),
-            receive_method,
+            use_io_uring,
+            inline,
             parse_queue_size: config.parse_queue_size,
         })
     }
@@ -136,10 +154,51 @@ impl UdpServer {
         Ok(vec![Arc::new(socket)])
     }
 
+    /// Sets the socket's receive buffer, the only buffer a burst has on the way to the threads
+    /// that answer it. On Linux `SO_RCVBUF` is silently capped at `net.core.rmem_max` (208 KB on
+    /// many systems); `SO_RCVBUFFORCE` is not, and is tried first: it works with
+    /// `CAP_NET_ADMIN`, which a tracker run as root has.
+    fn set_recv_buffer(socket: &Socket, size: usize) -> tokio::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            let value = libc::c_int::try_from(size).unwrap_or(libc::c_int::MAX);
+            // SAFETY: a valid socket descriptor and a pointer to a live `c_int` of the size passed.
+            let forced = unsafe {
+                libc::setsockopt(
+                    socket.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUFFORCE,
+                    (&value as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            } == 0;
+            if forced {
+                return Ok(());
+            }
+        }
+        socket.set_recv_buffer_size(size)
+    }
+
+    /// Warns when the kernel gave a socket less receive buffer than configured: bursts beyond it
+    /// are dropped before the tracker sees them, counted only as `RcvbufErrors` in
+    /// `/proc/net/snmp`.
+    fn warn_if_recv_buffer_capped(socket: &UdpSocket, requested: usize) {
+        // Linux reports twice the size set (the other half is its bookkeeping), so a buffer that
+        // got what was asked reads at least `requested`.
+        if let Ok(actual) = socket2::SockRef::from(socket).recv_buffer_size()
+            && actual < requested
+        {
+            log::warn!(
+                "[UDP] receive buffer is {actual} bytes, not the {requested} configured: the kernel caps it (on Linux at net.core.rmem_max). Raise the cap (sysctl -w net.core.rmem_max={requested}) or give the tracker CAP_NET_ADMIN, or bursts beyond the buffer are dropped"
+            );
+        }
+    }
+
     fn configure_socket(bind_address: SocketAddr, recv_buffer_size: usize, send_buffer_size: usize, reuse_address: bool, reuse_port: bool) -> tokio::io::Result<UdpSocket> {
         let domain = if bind_address.is_ipv4() { Domain::IPV4 } else { Domain::IPV6 };
         let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-        socket.set_recv_buffer_size(recv_buffer_size).map_err(tokio::io::Error::other)?;
+        Self::set_recv_buffer(&socket, recv_buffer_size)?;
         socket.set_send_buffer_size(send_buffer_size).map_err(tokio::io::Error::other)?;
         socket.set_reuse_address(reuse_address).map_err(tokio::io::Error::other)?;
         #[cfg(target_os = "linux")]
@@ -155,8 +214,20 @@ impl UdpServer {
     }
 
     /// Runs the UDP receive/parse/respond loops until the shutdown watch channel fires.
+    ///
+    /// Runs on the runtime `udp_service` spawned it on, which `main` builds with
+    /// `worker_threads` threads for this server; the sockets are registered with it too.
     pub async fn start(&self, mut rx: tokio::sync::watch::Receiver<bool>) {
-        let parse_pool = Arc::new(ParsePool::new(self.parse_queue_size, self.worker_threads, self.tracker.stats.clone()));
+        if self.inline {
+            info!("[UDP] receive backend: {}, {} threads receiving and answering", if cfg!(target_os = "linux") { "recvmmsg" } else { "recv_from" }, self.worker_threads);
+            for index in 0..self.worker_threads {
+                let socket = self.sockets[index % self.sockets.len()].clone();
+                tokio::spawn(Self::answer_loop(socket, self.tracker.clone(), rx.clone(), self.use_payload_ip, self.simple_proxy_protocol, self.proxy_addrs.clone()));
+            }
+            rx.changed().await.ok();
+            return;
+        }
+        let parse_pool = Arc::new(ParsePool::new(self.parse_queue_size, self.tracker.stats.clone()));
         parse_pool.start_thread(self.worker_threads, self.tracker.clone(), rx.clone(), self.use_payload_ip, self.simple_proxy_protocol, self.proxy_addrs.clone()).await;
         let payload = parse_pool.payload.clone();
         let tracker_queue = self.tracker.clone();
@@ -178,13 +249,10 @@ impl UdpServer {
         let udp_threads = self.udp_threads;
         let sockets = self.sockets.clone();
         let parse_pool_clone = parse_pool.clone();
-        let receive_method = self.receive_method;
         let bind_address = self.bind_address;
         let recv_buffer_size = self.recv_buffer_size;
         let send_buffer_size = self.send_buffer_size;
         let reuse_address = self.reuse_address;
-        // Runs on the runtime `udp_service` spawned it on, which `main` builds with `udp_threads`
-        // workers for this server.
         #[cfg(windows)]
         if sockets.is_empty() {
             info!("[UDP] receive backend: rio");
@@ -207,24 +275,16 @@ impl UdpServer {
         }
         let _ = (bind_address, recv_buffer_size, send_buffer_size, reuse_address);
 
-        #[cfg(target_os = "linux")]
-        let use_io_uring = {
-            let requested = receive_method == UdpReceiveMethod::io_uring;
-            let available = requested && crate::udp::impls::io_uring_recv::is_available();
-            if requested && !available {
-                log::warn!("[UDP] io_uring requested but unavailable (kernel/seccomp); falling back to recvmmsg");
-            }
-            info!("[UDP] receive backend: {}", if available { "io_uring" } else { "recvmmsg" });
-            available
-        };
-        #[cfg(not(target_os = "linux"))]
-        let _ = receive_method;
+        let use_io_uring = self.use_io_uring;
+        info!("[UDP] receive backend: {}, {udp_threads} receive threads feeding {} workers", if use_io_uring { "io_uring" } else if cfg!(target_os = "linux") { "recvmmsg" } else { "recv_from" }, self.worker_threads);
 
         for index in 0..udp_threads {
             let parse_pool_clone = parse_pool_clone.clone();
             let socket = sockets[index % sockets.len()].clone();
             let rx = rx.clone();
 
+            #[cfg(not(target_os = "linux"))]
+            let _ = use_io_uring;
             #[cfg(target_os = "linux")]
             if use_io_uring {
                 std::thread::Builder::new()
@@ -325,6 +385,115 @@ impl UdpServer {
                     }
                 }
             }
+        }
+    }
+
+    /// Receives on `socket` and answers every request itself, until the shutdown watch channel
+    /// fires: no queue and no worker to wake, so a packet costs one thread no wakeups beyond its
+    /// socket's. Replies go out in one `sendmmsg` per `recvmmsg` batch.
+    ///
+    /// Only for requests answered from memory: `answer` never waits on I/O, so a loop is never
+    /// held up for longer than it takes to compute.
+    #[cfg(target_os = "linux")]
+    async fn answer_loop(socket: Arc<UdpSocket>, tracker: Arc<TorrentTracker>, mut rx: tokio::sync::watch::Receiver<bool>, use_payload_ip: bool, simple_proxy_protocol: bool, proxy_addrs: Arc<Vec<IpAddr>>) {
+        use crate::udp::impls::batch_recv::{RecvBatch, BATCH};
+        use crate::udp::impls::batch_send::SendBatch;
+        use std::os::unix::io::AsRawFd;
+        use tokio::io::Interest;
+
+        /// Batches answered before going back to check for shutdown.
+        const MAX_DRAIN_ROUNDS: usize = 16;
+
+        let udp_sock = socket.local_addr().unwrap();
+        let fd = socket.as_raw_fd();
+        let mut batch = RecvBatch::new();
+        let mut replies = SendBatch::new();
+        loop {
+            tokio::select! {
+                biased;
+                _ = rx.changed() => {
+                    info!("Stopping UDP server: {udp_sock}...");
+                    break;
+                }
+                readable = socket.readable() => {
+                    if readable.is_err() {
+                        break;
+                    }
+                    for _ in 0..MAX_DRAIN_ROUNDS {
+                        let Ok(count) = socket.try_io(Interest::READABLE, || batch.recv(fd)) else {
+                            break;
+                        };
+                        for i in 0..count {
+                            let Some((data, remote_addr)) = batch.datagram(i) else {
+                                continue;
+                            };
+                            if data.is_empty() {
+                                continue;
+                            }
+                            if let Some(response) = Self::answer(&tracker, remote_addr, data, use_payload_ip, simple_proxy_protocol, &proxy_addrs).await {
+                                Self::batch_reply(&tracker, &socket, &mut replies, remote_addr, response).await;
+                            }
+                        }
+                        Self::send_batch(&socket, &mut replies).await;
+                        if count < BATCH {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Receives on `socket` and answers every request itself, until the shutdown watch channel
+    /// fires. One datagram a call: no `recvmmsg` outside Linux.
+    #[cfg(not(target_os = "linux"))]
+    async fn answer_loop(socket: Arc<UdpSocket>, tracker: Arc<TorrentTracker>, mut rx: tokio::sync::watch::Receiver<bool>, use_payload_ip: bool, simple_proxy_protocol: bool, proxy_addrs: Arc<Vec<IpAddr>>) {
+        let udp_sock = socket.local_addr().unwrap();
+        let mut data = [0u8; crate::udp::udp::MAX_PACKET_SIZE];
+        loop {
+            tokio::select! {
+                _ = rx.changed() => {
+                    info!("Stopping UDP server: {udp_sock}...");
+                    break;
+                }
+                Ok((valid_bytes, remote_addr)) = socket.recv_from(&mut data) => {
+                    if valid_bytes == 0 {
+                        continue;
+                    }
+                    if let Some(response) = Self::answer(&tracker, remote_addr, &data[..valid_bytes], use_payload_ip, simple_proxy_protocol, &proxy_addrs).await {
+                        Self::send_response(&tracker, UdpReply::Socket(socket.clone()), remote_addr, response).await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Answers one datagram received from `remote_addr`; `None` means send nothing.
+    pub(crate) async fn answer(tracker: &TorrentTracker, remote_addr: SocketAddr, data: &[u8], use_payload_ip: bool, simple_proxy_protocol: bool, proxy_addrs: &[IpAddr]) -> Option<Response> {
+        let (effective_addr, payload) = if simple_proxy_protocol {
+            ParsePool::extract_spp_info(remote_addr, data, proxy_addrs)
+        } else {
+            (remote_addr, data)
+        };
+        // The announce packet's IP field is unauthenticated, exactly like the SPP header, so it
+        // gets the same allowlist: honouring it from an arbitrary sender lets any client register
+        // a third party's address as a peer and point the swarm at it. An empty list keeps the
+        // legacy trust-anyone behaviour that config validation warns about at startup.
+        let payload_ip_allowed = use_payload_ip
+            && (proxy_addrs.is_empty() || proxy_addrs.contains(&remote_addr.ip()));
+        Self::handle_packet(effective_addr, payload, tracker, payload_ip_allowed).await
+    }
+
+    /// Encodes `response` into `batch`, sending the batch through `socket` first when it is full.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn batch_reply(tracker: &TorrentTracker, socket: &UdpSocket, batch: &mut crate::udp::impls::batch_send::SendBatch, remote_addr: SocketAddr, response: Response) {
+        if batch.is_full() {
+            Self::send_batch(socket, batch).await;
+        }
+        if let Err(error) = response.write(batch.push(remote_addr)) {
+            batch.pop();
+            tracker.update_stats_by_family(remote_addr.ip(), StatsEvent::Udp4InvalidRequest, StatsEvent::Udp6InvalidRequest, 1);
+            debug!("could not write response to bytes: {error}");
         }
     }
 

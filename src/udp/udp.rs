@@ -55,7 +55,7 @@ pub async fn udp_service(config: &UdpTrackersConfig, data: Arc<TorrentTracker>, 
         exit(1);
     });
     let spp_status = if config.simple_proxy_protocol { " with Simple Proxy Protocol enabled" } else { "" };
-    info!("[UDP] Starting a server listener on {} with {} UDP threads and {} worker threads{spp_status}", config.bind_address, config.udp_threads, config.worker_threads);
+    info!("[UDP] Starting a server listener on {}{spp_status}", config.bind_address);
     tokio_udp.spawn(async move {
         udp_server.start(rx).await;
     })

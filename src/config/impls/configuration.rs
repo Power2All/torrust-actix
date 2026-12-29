@@ -788,7 +788,7 @@ impl Configuration {
         remarks.insert(("http_server", "trusted_proxy_ips"), "# Optional: defaults to [] -- source IPs allowed to set real_ip; empty trusts any sender, which allows IP spoofing");
         remarks.insert(("api_server", "trusted_proxy_ips"), "# Optional: defaults to [] -- source IPs allowed to set real_ip; empty trusts any sender, which allows IP spoofing");
         remarks.insert(("udp_server", "proxy_addresses"), "# Optional: defaults to [] -- source IPs allowed to send a Simple Proxy Protocol header; empty trusts any sender");
-        remarks.insert(("udp_server", "parse_queue_size"), "# Optional: defaults to 16384 -- slots between the receive backend and the parse workers, preallocated at 312 bytes each (~5 MB)");
+        remarks.insert(("udp_server", "parse_queue_size"), "# Optional: defaults to 16384 -- slots between the receive threads and the workers with io_uring, RIO or in cluster slave mode, preallocated at 312 bytes each (~5 MB)");
         let mut section_remarks: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
         section_remarks.insert("sentry_config", "# Optional section: the entire [sentry_config] block can be omitted (defaults to disabled)");
         section_remarks.insert("database_structure.torrents", "# Optional section: omit to use default table/column names for torrents");

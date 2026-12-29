@@ -34,31 +34,12 @@ type PendingSends = Vec<(Arc<tokio::net::UdpSocket>, crate::udp::impls::batch_se
 #[cfg(not(target_os = "linux"))]
 type PendingSends = ();
 
-impl Drop for ParsePool {
-    // The last `Arc<ParsePool>` goes away at the end of an async receive loop, and dropping a
-    // runtime inside an async context panics; under the release profile's `panic = 'abort'` that
-    // killed the process on every shutdown before the final save to the database ran.
-    // `shutdown_background` is the one way to dispose of a runtime that async code allows.
-    fn drop(&mut self) {
-        if let Some(runtime) = self.udp_runtime.take() {
-            runtime.shutdown_background();
-        }
-    }
-}
-
 impl ParsePool {
     /// Creates the bounded packet queue shared between receive backends and parse workers.
-    pub fn new(capacity: usize, threads: usize, stats: Arc<StatsAtomics>) -> ParsePool {
-        let tokio_udp = tokio::runtime::Builder::new_multi_thread()
-            .thread_name("worker")
-            .worker_threads(threads)
-            .enable_all()
-            .build()
-            .unwrap();
+    pub fn new(capacity: usize, stats: Arc<StatsAtomics>) -> ParsePool {
         ParsePool {
             payload: Arc::new(ArrayQueue::new(capacity)),
             notify: Arc::new(tokio::sync::Notify::new()),
-            udp_runtime: Some(tokio_udp),
             stats,
         }
     }
@@ -72,18 +53,17 @@ impl ParsePool {
         }
     }
 
-    /// Spawns `threads` async workers that drain the packet queue, run the UDP request pipeline
-    /// and send replies, until the shutdown watch channel fires.
+    /// Spawns `threads` async workers on the current runtime that drain the packet queue, run the
+    /// UDP request pipeline and send replies, until the shutdown watch channel fires.
     pub async fn start_thread(&self, threads: usize, tracker: Arc<TorrentTracker>, shutdown_handler: tokio::sync::watch::Receiver<bool>, use_payload_ip: bool, simple_proxy_protocol: bool, proxy_addrs: Arc<Vec<std::net::IpAddr>>) {
         let is_slave_mode = tracker.config.tracker_config.cluster == ClusterMode::slave;
-        let runtime = self.udp_runtime.as_ref().expect("parse pool runtime is only taken on drop");
         for i in 0..threads {
             let payload = self.payload.clone();
             let notify = self.notify.clone();
             let tracker_cloned = tracker.clone();
             let mut shutdown_handler = shutdown_handler.clone();
             let proxy_addrs = proxy_addrs.clone();
-            runtime.spawn(async move {
+            tokio::spawn(async move {
                 info!("[UDP] Start Parse Pool thread {i}...");
                 let mut batch: Vec<UdpPacket> = Vec::with_capacity(BATCH_SIZE);
                 #[allow(clippy::let_unit_value)]
@@ -114,28 +94,15 @@ impl ParsePool {
                                     simple_proxy_protocol,
                                     &proxy_addrs,
                                 ).await;
-                            } else {
-                                let (effective_addr, payload_slice) = if simple_proxy_protocol {
-                                    Self::extract_spp_info(&packet, &proxy_addrs)
-                                } else {
-                                    (packet.remote_addr, packet.data.as_slice())
-                                };
-                                // The announce packet's IP field is unauthenticated, exactly like
-                                // the SPP header, so it gets the same allowlist: honouring it from
-                                // an arbitrary sender lets any client register a third party's
-                                // address as a peer and point the swarm at it. An empty list keeps
-                                // the legacy trust-anyone behaviour that config validation warns
-                                // about at startup.
-                                let payload_ip_allowed = use_payload_ip
-                                    && (proxy_addrs.is_empty() || proxy_addrs.contains(&packet.remote_addr.ip()));
-                                if let Some(response) = UdpServer::handle_packet(
-                                    effective_addr,
-                                    payload_slice,
-                                    &tracker_cloned,
-                                    payload_ip_allowed
-                                ).await {
-                                    Self::queue_reply(&tracker_cloned, &mut sends, packet.reply, packet.remote_addr, response).await;
-                                }
+                            } else if let Some(response) = UdpServer::answer(
+                                &tracker_cloned,
+                                packet.remote_addr,
+                                &packet.data,
+                                use_payload_ip,
+                                simple_proxy_protocol,
+                                &proxy_addrs
+                            ).await {
+                                Self::queue_reply(&tracker_cloned, &mut sends, packet.reply, packet.remote_addr, response).await;
                             }
                         }
                         Self::flush_replies(&mut sends).await;
@@ -173,14 +140,7 @@ impl ParsePool {
             }
         };
         let (socket, batch) = &mut sends[index];
-        if batch.is_full() {
-            UdpServer::send_batch(socket, batch).await;
-        }
-        if let Err(error) = response.write(batch.push(remote_addr)) {
-            batch.pop();
-            tracker.update_stats_by_family(remote_addr.ip(), StatsEvent::Udp4InvalidRequest, StatsEvent::Udp6InvalidRequest, 1);
-            debug!("could not write response to bytes: {error}");
-        }
+        UdpServer::batch_reply(tracker, socket, batch, remote_addr, response).await;
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -205,16 +165,14 @@ impl ParsePool {
     /// `proxy_addrs` lists the sources permitted to speak SPP; the header is unauthenticated, so
     /// honouring it from an arbitrary sender lets anyone choose their recorded address. An empty
     /// list trusts any sender, which configuration validation warns about at startup.
-    fn extract_spp_info<'a>(packet: &'a UdpPacket, proxy_addrs: &[std::net::IpAddr]) -> (SocketAddr, &'a [u8]) {
-        let data = packet.data.as_slice();
-        if !proxy_addrs.is_empty() && !proxy_addrs.contains(&packet.remote_addr.ip()) {
+    pub(crate) fn extract_spp_info<'a>(remote_addr: SocketAddr, data: &'a [u8], proxy_addrs: &[std::net::IpAddr]) -> (SocketAddr, &'a [u8]) {
+        if !proxy_addrs.is_empty() && !proxy_addrs.contains(&remote_addr.ip()) {
             if has_spp_magic(data) {
                 debug!(
-                    "[UDP SPP] Ignoring proxy header from untrusted source {}",
-                    packet.remote_addr
+                    "[UDP SPP] Ignoring proxy header from untrusted source {remote_addr}"
                 );
             }
-            return (packet.remote_addr, data);
+            return (remote_addr, data);
         }
         match parse_spp_header(data) {
             SppParseResult::Found { header, payload_offset } => {
@@ -226,18 +184,18 @@ impl ParsePool {
                 (header.client_socket_addr(), &data[payload_offset..])
             }
             SppParseResult::NotPresent => {
-                (packet.remote_addr, data)
+                (remote_addr, data)
             }
             SppParseResult::Malformed(msg) => {
                 warn!("[UDP SPP] Malformed SPP header: {msg}");
-                (packet.remote_addr, data)
+                (remote_addr, data)
             }
         }
     }
 
     async fn handle_slave_forward(tracker: &Arc<TorrentTracker>, packet: UdpPacket, simple_proxy_protocol: bool, proxy_addrs: &[std::net::IpAddr]) {
         let (effective_addr, payload_data) = if simple_proxy_protocol {
-            let (addr, slice) = Self::extract_spp_info(&packet, proxy_addrs);
+            let (addr, slice) = Self::extract_spp_info(packet.remote_addr, &packet.data, proxy_addrs);
             (addr, slice.to_vec())
         } else {
             (packet.remote_addr, packet.data.to_vec())

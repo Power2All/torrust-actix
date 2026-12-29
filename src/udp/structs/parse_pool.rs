@@ -9,8 +9,6 @@ pub struct ParsePool {
     /// stored when no worker is waiting, so a push between a worker's last pop and its wait is
     /// not lost.
     pub notify: Arc<tokio::sync::Notify>,
-    /// Always `Some` until dropped; see the `Drop` impl for why it is an `Option`.
-    pub udp_runtime: Option<tokio::runtime::Runtime>,
     /// The tracker's statistics, for counting packets dropped on a full queue.
     pub stats: Arc<StatsAtomics>,
 }

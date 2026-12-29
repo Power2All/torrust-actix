@@ -184,11 +184,11 @@ fn main() -> std::io::Result<()>
             for udp_server_object in &config.udp_server {
                 if udp_server_object.enabled {
                     udp_check_host_and_port_used(&udp_server_object.bind_address)?;
-                    let udp_threads: usize = udp_server_object.udp_threads;
-
+                    // The threads that answer requests: `worker_threads` receive and answer on
+                    // their own sockets, or work the queue io_uring, RIO or a slave fills.
                     let tokio_udp = Arc::new(Builder::new_multi_thread()
                         .thread_name("udp")
-                        .worker_threads(udp_threads)
+                        .worker_threads(udp_server_object.worker_threads)
                         .enable_all()
                         .build()?);
 

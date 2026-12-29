@@ -394,7 +394,7 @@ async fn test_a_full_parse_queue_counts_the_packets_it_drops() {
 
     let tracker = common::create_test_tracker().await;
     let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
-    let pool = ParsePool::new(4, 1, tracker.stats.clone());
+    let pool = ParsePool::new(4, tracker.stats.clone());
     for port in 0..10u16 {
         pool.push(UdpPacket {
             remote_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1000 + port),
@@ -404,4 +404,107 @@ async fn test_a_full_parse_queue_counts_the_packets_it_drops() {
     }
     assert_eq!(pool.payload.len(), 4);
     assert_eq!(tracker.get_stats().udp_queue_dropped, 6);
+}
+
+/// One BEP 15 request/reply over a client socket; panics on a timeout.
+fn udp_exchange(client: &std::net::UdpSocket, request: &[u8], reply: &mut [u8]) -> usize {
+    client.send(request).unwrap();
+    client.recv(reply).expect("no reply from the tracker")
+}
+
+#[test]
+fn test_udp_server_answers_every_client_from_its_receive_threads() {
+    // The default receive path answers in the receive loops themselves, one socket each with
+    // SO_REUSEPORT. Many clients at once spread over those sockets; every request must still get
+    // its own answer, from the server's address, and be counted once.
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use torrust_actix::udp::udp::udp_service;
+
+    const CLIENTS: u32 = 32;
+    const ANNOUNCES: u32 = 50;
+    let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let server_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let config = Arc::new(common::build_test_config(|config| {
+        let udp = &mut config.udp_server[0];
+        udp.enabled = true;
+        udp.bind_address = server_addr.to_string();
+        udp.udp_threads = 1;
+        udp.worker_threads = 4;
+    }));
+    let main_runtime = tokio::runtime::Runtime::new().unwrap();
+    let udp_runtime = Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap());
+    let tracker = main_runtime.block_on(torrust_actix::tracker::structs::torrent_tracker::TorrentTracker::new(config.clone(), false));
+    let tracker = Arc::new(tracker);
+    let (shutdown, rx) = tokio::sync::watch::channel(false);
+    main_runtime.block_on(udp_service(&config.udp_server[0], tracker.clone(), rx, udp_runtime.clone()));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    let info_hash = [7u8; 20];
+    let transaction = AtomicU32::new(1);
+    std::thread::scope(|scope| {
+        for client_index in 0..CLIENTS {
+            let transaction = &transaction;
+            scope.spawn(move || {
+                let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                client.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                client.connect(server_addr).unwrap();
+                let mut reply = [0u8; 2048];
+
+                let tx = transaction.fetch_add(1, Ordering::Relaxed);
+                let mut connect = Vec::new();
+                connect.extend_from_slice(&PROTOCOL_IDENTIFIER.to_be_bytes());
+                connect.extend_from_slice(&0u32.to_be_bytes());
+                connect.extend_from_slice(&tx.to_be_bytes());
+                assert_eq!(udp_exchange(&client, &connect, &mut reply), 16);
+                assert_eq!(reply[..8], [0, 0, 0, 0, tx.to_be_bytes()[0], tx.to_be_bytes()[1], tx.to_be_bytes()[2], tx.to_be_bytes()[3]]);
+                let connection_id: [u8; 8] = reply[8..16].try_into().unwrap();
+
+                for round in 0..ANNOUNCES {
+                    let tx = transaction.fetch_add(1, Ordering::Relaxed);
+                    let mut peer_id = [0u8; 20];
+                    peer_id[..4].copy_from_slice(&client_index.to_be_bytes());
+                    peer_id[4..8].copy_from_slice(&round.to_be_bytes());
+                    let mut announce = Vec::new();
+                    announce.extend_from_slice(&connection_id);
+                    announce.extend_from_slice(&1u32.to_be_bytes());
+                    announce.extend_from_slice(&tx.to_be_bytes());
+                    announce.extend_from_slice(&info_hash);
+                    announce.extend_from_slice(&peer_id);
+                    announce.extend_from_slice(&0u64.to_be_bytes());
+                    announce.extend_from_slice(&100u64.to_be_bytes());
+                    announce.extend_from_slice(&0u64.to_be_bytes());
+                    announce.extend_from_slice(&2u32.to_be_bytes());
+                    announce.extend_from_slice(&0u32.to_be_bytes());
+                    announce.extend_from_slice(&0u32.to_be_bytes());
+                    announce.extend_from_slice(&5i32.to_be_bytes());
+                    announce.extend_from_slice(&6881u16.to_be_bytes());
+                    let len = udp_exchange(&client, &announce, &mut reply);
+                    assert!(len >= 20, "short announce reply: {len} bytes");
+                    assert_eq!(reply[..4], 1u32.to_be_bytes(), "not an announce reply");
+                    assert_eq!(reply[4..8], tx.to_be_bytes(), "reply to another request");
+                }
+
+                // A connection id the tracker never issued is refused, not answered as an
+                // announce: the anti-spoofing check still runs on this path.
+                let mut forged = connect.clone();
+                forged[..8].copy_from_slice(&u64::from_be_bytes(connection_id).wrapping_add(1).to_be_bytes());
+                forged[8..12].copy_from_slice(&1u32.to_be_bytes());
+                forged.resize(98, 0);
+                udp_exchange(&client, &forged, &mut reply);
+                assert_eq!(reply[..4], 3u32.to_be_bytes(), "a forged connection id must get an error");
+            });
+        }
+    });
+
+    let stats = tracker.get_stats();
+    assert_eq!(stats.udp4_connections_handled, CLIENTS as i64);
+    assert_eq!(stats.udp4_announces_handled, (CLIENTS * ANNOUNCES) as i64);
+    assert_eq!(stats.peers, (CLIENTS * ANNOUNCES) as i64);
+    assert_eq!(stats.udp_queue_dropped, 0);
+    shutdown.send(true).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    if let Ok(udp_runtime) = Arc::try_unwrap(udp_runtime) {
+        udp_runtime.shutdown_background();
+    }
+    main_runtime.shutdown_background();
 }

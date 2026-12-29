@@ -4,7 +4,6 @@ use std::net::{
 };
 use std::sync::Arc;
 use tokio::net::UdpSocket;
-use crate::config::enums::udp_receive_method::UdpReceiveMethod;
 use crate::tracker::structs::torrent_tracker::TorrentTracker;
 
 #[derive(Debug)]
@@ -22,7 +21,12 @@ pub struct UdpServer {
     /// Sources permitted to prepend a Simple Proxy Protocol header. Empty means "any",
     /// which is the legacy behaviour.
     pub(crate) proxy_addrs: Arc<Vec<IpAddr>>,
-    pub(crate) receive_method: UdpReceiveMethod,
+    /// Receive with io_uring threads (Linux, when requested and available).
+    pub(crate) use_io_uring: bool,
+    /// Each receive loop answers its own packets, with no queue or worker in between. Off for
+    /// io_uring and RIO, whose receivers are dedicated threads, and in cluster slave mode, where
+    /// answering waits on the master.
+    pub(crate) inline: bool,
     /// Slots in the receive-to-parse queue; preallocated in full at 312 bytes each.
     pub(crate) parse_queue_size: usize,
 }
