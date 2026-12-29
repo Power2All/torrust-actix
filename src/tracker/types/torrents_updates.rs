@@ -1,91 +1,83 @@
 use crate::tracker::enums::updates_action::UpdatesAction;
 use crate::tracker::structs::info_hash::InfoHash;
-use crate::tracker::structs::torrent_update_data::TorrentUpdateData;
+use crate::tracker::structs::torrent_counts::TorrentCounts;
 use crate::tracker::types::ahash_map::AHashMap;
-use parking_lot::RwLock;
+use crate::tracker::types::shards::{
+    ShardKey,
+    Shards
+};
 use std::collections::hash_map::Entry;
 use std::collections::BTreeMap;
+use std::hash::Hash;
 use std::sync::Arc;
 
-/// Number of independently locked shards, matching the torrent store.
-const SHARDS: usize = 256;
+/// A pending update: its sequence number within its shard, the data to write and what to do
+/// with it.
+pub type PendingUpdate<V> = (u64, V, UpdatesAction);
 
-/// A pending torrent update: the sequence number that ordered it, the counters to write and
-/// what to do with them.
-pub type PendingUpdate = (u128, TorrentUpdateData, UpdatesAction);
-
-/// Queue of torrent stat changes awaiting the next database/cache flush.
-///
-/// Sharded by the first byte of the info-hash, like the torrent store, so the announce path does
-/// not serialise on one lock. Entries are keyed by info-hash and deduplicated on insert, highest
-/// sequence number winning, which bounds the queue by distinct torrents touched rather than by
-/// announces served between flushes.
+/// One shard of an [`UpdateQueue`]: its pending updates and the last sequence number it gave out.
 #[derive(Debug)]
-pub struct TorrentUpdateQueue {
-    shards: [RwLock<AHashMap<InfoHash, PendingUpdate>>; SHARDS],
+pub struct QueueShard<K, V> {
+    pending: AHashMap<K, PendingUpdate<V>>,
+    seq: u64,
 }
 
-impl Default for TorrentUpdateQueue {
+impl<K, V> Default for QueueShard<K, V> {
     fn default() -> Self {
-        Self::new()
+        QueueShard { pending: AHashMap::default(), seq: 0 }
     }
 }
 
-impl TorrentUpdateQueue {
-    /// Creates an empty queue with 256 independently locked shards.
-    pub fn new() -> Self {
-        Self {
-            shards: std::array::from_fn(|_| RwLock::new(AHashMap::default())),
-        }
-    }
+/// Changes awaiting the next database/cache flush, at most one per key: a newer update replaces
+/// the queued one, which bounds the queue by distinct keys touched rather than by announces
+/// served between flushes.
+///
+/// Sharded like the stores it mirrors, so the announce path does not serialise on one lock.
+/// Sequence numbers are counted per shard, under its lock: a key always lands in the same shard,
+/// so they order its updates without a counter every core shares, and the insert that takes the
+/// lock last is the newest.
+#[derive(Debug)]
+pub struct UpdateQueue<K, V> {
+    shards: Shards<QueueShard<K, V>>,
+}
 
-    #[inline]
-    fn shard(&self, info_hash: InfoHash) -> &RwLock<AHashMap<InfoHash, PendingUpdate>> {
-        &self.shards[info_hash.0[0] as usize]
+impl<K, V> Default for UpdateQueue<K, V> {
+    fn default() -> Self {
+        UpdateQueue { shards: Shards::default() }
     }
+}
 
-    /// Queues an update for `info_hash`, replacing any pending update with a lower sequence
-    /// number.
+impl<K: ShardKey + Copy + Eq + Hash + Ord, V: Clone> UpdateQueue<K, V> {
+    /// Queues an update for `key`, replacing any pending one.
     ///
-    /// Returns `true` when this created a new queue slot, so the caller can keep the
-    /// `torrents_updates` statistic equal to the number of pending entries.
+    /// Returns `true` when this created a new queue slot, so the caller can keep the queue's
+    /// statistic equal to the number of pending entries.
     #[inline]
-    pub fn insert(&self, seq: u128, info_hash: InfoHash, data: TorrentUpdateData, action: UpdatesAction) -> bool {
-        let mut lock = self.shard(info_hash).write();
-        match lock.entry(info_hash) {
-            Entry::Occupied(mut o) => {
-                // Threads can take sequence numbers in one order and reach this lock in another,
-                // so the later writer is not necessarily the newer update.
-                if seq > o.get().0 {
-                    o.insert((seq, data, action));
-                }
-                false
-            }
-            Entry::Vacant(v) => {
-                v.insert((seq, data, action));
-                true
-            }
-        }
+    pub fn insert(&self, key: K, data: V, action: UpdatesAction) -> bool {
+        let mut shard = self.shards.of(&key).write();
+        shard.seq += 1;
+        let seq = shard.seq;
+        shard.pending.insert(key, (seq, data, action)).is_none()
     }
 
     /// Removes and returns every pending update.
-    pub fn drain(&self) -> BTreeMap<InfoHash, PendingUpdate> {
+    pub fn drain(&self) -> BTreeMap<K, PendingUpdate<V>> {
         let mut drained = BTreeMap::new();
-        for shard in &self.shards {
-            let taken = std::mem::take(&mut *shard.write());
-            drained.extend(taken);
+        for shard in self.shards.iter() {
+            drained.extend(shard.write().pending.drain());
         }
         drained
     }
 
-    /// Puts drained updates back after a failed flush, skipping any info-hash that has since
-    /// been given a newer update.
+    /// Puts drained updates back after a failed flush, skipping any key that has since been
+    /// given a newer update.
     ///
     /// Returns how many entries were restored.
-    pub fn restore(&self, updates: BTreeMap<InfoHash, PendingUpdate>) -> i64 {
+    pub fn restore(&self, updates: BTreeMap<K, PendingUpdate<V>>) -> i64 {
         let mut restored = 0i64;
-        for (info_hash, (seq, data, action)) in updates {
-            if self.insert(seq, info_hash, data, action) {
+        for (key, update) in updates {
+            if let Entry::Vacant(v) = self.shards.of(&key).write().pending.entry(key) {
+                v.insert(update);
                 restored += 1;
             }
         }
@@ -93,21 +85,40 @@ impl TorrentUpdateQueue {
     }
 
     /// Returns a copy of the pending updates without removing them.
-    pub fn snapshot(&self) -> BTreeMap<InfoHash, PendingUpdate> {
+    pub fn snapshot(&self) -> BTreeMap<K, PendingUpdate<V>> {
         let mut out = BTreeMap::new();
-        for shard in &self.shards {
-            out.extend(shard.read().iter().map(|(k, v)| (*k, *v)));
+        for shard in self.shards.iter() {
+            out.extend(shard.read().pending.iter().map(|(k, v)| (*k, v.clone())));
         }
         out
     }
 
-    /// Drops every pending update.
-    pub fn clear(&self) {
-        for shard in &self.shards {
-            shard.write().clear();
+    /// Removes a flushed snapshot from the queue. An entry whose sequence number changed while
+    /// the flush ran was replaced by a newer update, so it stays for the next flush.
+    ///
+    /// Returns how many entries were removed.
+    pub fn retire(&self, flushed: &BTreeMap<K, PendingUpdate<V>>) -> i64 {
+        let mut removed = 0i64;
+        for (key, (seq, ..)) in flushed {
+            let mut shard = self.shards.of(key).write();
+            if let Entry::Occupied(o) = shard.pending.entry(*key)
+                && o.get().0 == *seq {
+                o.remove();
+                removed += 1;
+            }
         }
+        removed
     }
 
+    /// Drops every pending update.
+    pub fn clear(&self) {
+        for shard in self.shards.iter() {
+            shard.write().pending.clear();
+        }
+    }
 }
+
+/// Queue of torrent stat changes awaiting the next database/cache flush.
+pub type TorrentUpdateQueue = UpdateQueue<InfoHash, TorrentCounts>;
 
 pub type TorrentsUpdates = Arc<TorrentUpdateQueue>;

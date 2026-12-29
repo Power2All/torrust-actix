@@ -3,7 +3,6 @@ use crate::tracker::enums::announce_event::AnnounceEvent;
 use crate::tracker::structs::info_hash::InfoHash;
 use crate::tracker::structs::peer_id::PeerId;
 use crate::udp::enums::request::Request;
-use crate::udp::enums::request_parse_error::RequestParseError;
 use crate::udp::structs::announce_request::AnnounceRequest;
 use crate::udp::structs::connect_request::ConnectRequest;
 use crate::udp::structs::connection_id::ConnectionId;
@@ -16,123 +15,66 @@ use crate::udp::udp::{
     read_be,
     PROTOCOL_IDENTIFIER
 };
-use std::io;
 use std::io::{
     Cursor,
     Read
 };
 use std::net::Ipv4Addr;
 
-impl From<ConnectRequest> for Request {
-    fn from(r: ConnectRequest) -> Self {
-        Self::Connect(r)
-    }
-}
-
-impl From<AnnounceRequest> for Request {
-    fn from(r: AnnounceRequest) -> Self {
-        Self::Announce(r)
-    }
-}
-
-impl From<ScrapeRequest> for Request {
-    fn from(r: ScrapeRequest) -> Self {
-        Self::Scrape(r)
-    }
-}
-
 impl Request {
 
     /// Parses a BEP 15 datagram into a connect, announce or scrape request.
     ///
-    /// Scrape requests are capped at `max_scrape_torrents` info-hashes.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`RequestParseError`] carrying enough context to answer with an error packet
-    /// when possible.
-    pub fn from_bytes(bytes: &[u8], max_scrape_torrents: u8) -> Result<Self, RequestParseError> {
+    /// Scrape requests are capped at `max_scrape_torrents` info-hashes. `None` for anything else:
+    /// a datagram that is no valid request is not answered (see `UdpServer::handle_packet`).
+    pub fn from_bytes(bytes: &[u8], max_scrape_torrents: u8) -> Option<Self> {
         if bytes.len() < 16 {
-            return Err(RequestParseError::unsendable_text("Packet too short"));
+            return None;
         }
-        let connection_id = i64::from_be_bytes(bytes[0..8].try_into().map_err(|_|
-            RequestParseError::unsendable_io(io::Error::new(io::ErrorKind::InvalidData, "Invalid connection_id"))
-        )?);
-        let action = i32::from_be_bytes(bytes[8..12].try_into().map_err(|_|
-            RequestParseError::unsendable_io(io::Error::new(io::ErrorKind::InvalidData, "Invalid action"))
-        )?);
-        let transaction_id = i32::from_be_bytes(bytes[12..16].try_into().map_err(|_|
-            RequestParseError::unsendable_io(io::Error::new(io::ErrorKind::InvalidData, "Invalid transaction_id"))
-        )?);
+        // Infallible after the length check.
+        let connection_id = i64::from_be_bytes(bytes[0..8].try_into().expect("8 bytes"));
+        let action = i32::from_be_bytes(bytes[8..12].try_into().expect("4 bytes"));
+        let transaction_id = i32::from_be_bytes(bytes[12..16].try_into().expect("4 bytes"));
         if action == 0 {
             if connection_id == PROTOCOL_IDENTIFIER {
-                return Ok(ConnectRequest {
+                return Some(Request::Connect(ConnectRequest {
                     transaction_id: TransactionId(transaction_id),
-                }.into());
+                }));
             }
-            return Err(RequestParseError::unsendable_text("Protocol identifier missing"));
+            return None;
         }
         let mut cursor = Cursor::new(bytes);
         cursor.set_position(16);
         match action {
-            0 => {
-                if connection_id == PROTOCOL_IDENTIFIER {
-                    Ok(ConnectRequest {
-                        transaction_id: TransactionId(transaction_id),
-                    }.into())
-                } else {
-                    Err(RequestParseError::unsendable_text(
-                        "Protocol identifier missing",
-                    ))
-                }
-            }
             1 => {
                 let mut info_hash = [0; 20];
                 let mut peer_id = [0; 20];
                 let mut ip = [0; 4];
-                let sendable_err = |err: io::Error| {
-                    RequestParseError::sendable_io(err, connection_id, transaction_id)
-                };
-                cursor.read_exact(&mut info_hash).map_err(sendable_err)?;
-                cursor.read_exact(&mut peer_id).map_err(sendable_err)?;
-                let bytes_downloaded = i64::from_be_bytes(read_be(&mut cursor).map_err(sendable_err)?);
-                let bytes_left = i64::from_be_bytes(read_be(&mut cursor).map_err(sendable_err)?);
-                let bytes_uploaded = i64::from_be_bytes(read_be(&mut cursor).map_err(sendable_err)?);
-                let event = i32::from_be_bytes(read_be(&mut cursor).map_err(sendable_err)?);
-                cursor.read_exact(&mut ip).map_err(sendable_err)?;
-                let key = u32::from_be_bytes(read_be(&mut cursor).map_err(sendable_err)?);
-                let peers_wanted = i32::from_be_bytes(read_be(&mut cursor).map_err(sendable_err)?);
-                let port = u16::from_be_bytes(read_be(&mut cursor).map_err(sendable_err)?);
+                cursor.read_exact(&mut info_hash).ok()?;
+                cursor.read_exact(&mut peer_id).ok()?;
+                let bytes_downloaded = i64::from_be_bytes(read_be(&mut cursor).ok()?);
+                let bytes_left = i64::from_be_bytes(read_be(&mut cursor).ok()?);
+                let bytes_uploaded = i64::from_be_bytes(read_be(&mut cursor).ok()?);
+                let event = i32::from_be_bytes(read_be(&mut cursor).ok()?);
+                cursor.read_exact(&mut ip).ok()?;
+                let key = u32::from_be_bytes(read_be(&mut cursor).ok()?);
+                let peers_wanted = i32::from_be_bytes(read_be(&mut cursor).ok()?);
+                let port = u16::from_be_bytes(read_be(&mut cursor).ok()?);
                 let opt_ip = if ip == [0; 4] {
                     None
                 } else {
                     Some(Ipv4Addr::from(ip))
                 };
-                let path = if cursor.position() < bytes.len() as u64 {
-                    let option_byte = read_be::<1>(&mut cursor).ok().map(|b| b[0]);
-                    let option_size = read_be::<1>(&mut cursor).ok().map(|b| b[0]);
-                    if option_byte == Some(2) {
-                        if let Some(size) = option_size {
-                            let size_usize = size as usize;
-                            if cursor.position() + size_usize as u64 <= bytes.len() as u64 {
-                                let start_pos = cursor.position() as usize;
-                                let end_pos = start_pos + size_usize;
-                                std::str::from_utf8(&bytes[start_pos..end_pos])
-                                    .unwrap_or_default()
-                                    .to_string()
-                            } else {
-                                String::new()
-                            }
-                        } else {
-                            String::new()
-                        }
-                    } else {
-                        String::new()
-                    }
-                } else {
-                    String::new()
+                // BEP 41: only a URLData option (type 2) in first place is read; its path must
+                // fit the datagram and be UTF-8, else it is empty.
+                let path = match &bytes[cursor.position() as usize..] {
+                    [2, size, rest @ ..] => rest.get(..usize::from(*size))
+                        .and_then(|path| std::str::from_utf8(path).ok())
+                        .unwrap_or_default()
+                        .to_string(),
+                    _ => String::new(),
                 };
-                Ok(AnnounceRequest {
+                Some(Request::Announce(AnnounceRequest {
                     connection_id: ConnectionId(connection_id),
                     transaction_id: TransactionId(transaction_id),
                     info_hash: InfoHash(info_hash),
@@ -146,7 +88,7 @@ impl Request {
                     peers_wanted: NumberOfPeers(peers_wanted),
                     port: Port(port),
                     path,
-                }.into())
+                }))
             }
             2 => {
                 let position = cursor.position() as usize;
@@ -155,28 +97,21 @@ impl Request {
                 let available_hashes = remaining_bytes.len() / 20;
                 let actual_hashes = available_hashes.min(max_hashes);
                 if actual_hashes == 0 {
-                    return Err(RequestParseError::sendable_text(
-                        "Full scrapes are not allowed",
-                        connection_id,
-                        transaction_id,
-                    ));
+                    // Full scrapes are not allowed.
+                    return None;
                 }
                 // Whole 20-byte chunks only, so there is no short hash left to reject.
                 let info_hashes: Vec<InfoHash> = remaining_bytes.as_chunks::<20>().0.iter()
                     .take(actual_hashes)
                     .map(|hash| InfoHash(*hash))
                     .collect();
-                Ok(ScrapeRequest {
+                Some(Request::Scrape(ScrapeRequest {
                     connection_id: ConnectionId(connection_id),
                     transaction_id: TransactionId(transaction_id),
                     info_hashes,
-                }.into())
+                }))
             }
-            _ => Err(RequestParseError::sendable_text(
-                "Invalid action",
-                connection_id,
-                transaction_id,
-            )),
+            _ => None,
         }
     }
 }

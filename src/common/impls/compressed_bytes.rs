@@ -15,7 +15,7 @@ impl CompressedBytes {
         let level = state.map_or(1, |st| st.level);
         match state.map(|st| &st.algorithm).unwrap_or(&CompressionAlgorithm::Lz4) {
             CompressionAlgorithm::Lz4 => {
-                CompressedBytes(Arc::from(lz4_flex::compress_prepend_size(s.as_bytes())))
+                CompressedBytes(Arc::from(lz4_flex::block::compress_prepend_size(s.as_bytes())))
             }
             CompressionAlgorithm::Zstd => {
                 CompressedBytes(Arc::from(
@@ -35,7 +35,7 @@ impl CompressedBytes {
         }
         match state.map(|st| &st.algorithm).unwrap_or(&CompressionAlgorithm::Lz4) {
             CompressionAlgorithm::Lz4 => {
-                lz4_flex::decompress_size_prepended(&self.0[..])
+                lz4_flex::block::decompress_size_prepended(&self.0[..])
                     .ok()
                     .and_then(|v| String::from_utf8(v).ok())
                     .unwrap_or_default()

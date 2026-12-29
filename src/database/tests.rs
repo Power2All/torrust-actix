@@ -65,6 +65,33 @@ mod database_tests {
             );
         }
 
+        /// The users statements `save_users` sends, built the way it builds them. MySQL and SQLite
+        /// match the hand-written statements they replaced; PostgreSQL now quotes its identifiers,
+        /// which `validate_value` (lowercase-only names) makes equivalent to the old unquoted text.
+        #[test]
+        fn test_users_upsert_and_update_queries() {
+            let users = |engine: DatabaseDrivers, id: &str| {
+                let key = database::format_hash_value(engine, "ab", true);
+                let values = [("key", key.as_str()), ("uploaded", "1"), ("downloaded", "2"), ("completed", "3"), ("active", "1"), ("updated", "5")];
+                (
+                    database::build_upsert_query(engine, "users", "uuid", &values, &values.map(|(column, _)| column), id),
+                    database::build_update_ignore_query(engine, "users", "uuid", &values, id),
+                )
+            };
+            assert_eq!(users(DatabaseDrivers::mysql, "?"), (
+                "INSERT INTO `users` (`uuid`, `key`, `uploaded`, `downloaded`, `completed`, `active`, `updated`) VALUES (?, UNHEX('ab'), 1, 2, 3, 1, 5) ON DUPLICATE KEY UPDATE `key`=VALUES(`key`), `uploaded`=VALUES(`uploaded`), `downloaded`=VALUES(`downloaded`), `completed`=VALUES(`completed`), `active`=VALUES(`active`), `updated`=VALUES(`updated`)".to_string(),
+                "UPDATE IGNORE `users` SET `key`=UNHEX('ab'), `uploaded`=1, `downloaded`=2, `completed`=3, `active`=1, `updated`=5 WHERE `uuid`=?".to_string(),
+            ));
+            assert_eq!(users(DatabaseDrivers::sqlite3, "?"), (
+                "INSERT INTO `users` (`uuid`, `key`, `uploaded`, `downloaded`, `completed`, `active`, `updated`) VALUES (?, X'ab', 1, 2, 3, 1, 5) ON CONFLICT (`uuid`) DO UPDATE SET `key`=excluded.`key`, `uploaded`=excluded.`uploaded`, `downloaded`=excluded.`downloaded`, `completed`=excluded.`completed`, `active`=excluded.`active`, `updated`=excluded.`updated`".to_string(),
+                "UPDATE OR IGNORE `users` SET `key`=X'ab', `uploaded`=1, `downloaded`=2, `completed`=3, `active`=1, `updated`=5 WHERE `uuid`=?".to_string(),
+            ));
+            assert_eq!(users(DatabaseDrivers::pgsql, "$1"), (
+                "INSERT INTO \"users\" (\"uuid\", \"key\", \"uploaded\", \"downloaded\", \"completed\", \"active\", \"updated\") VALUES ($1, decode('ab', 'hex'), 1, 2, 3, 1, 5) ON CONFLICT (\"uuid\") DO UPDATE SET \"key\"=excluded.\"key\", \"uploaded\"=excluded.\"uploaded\", \"downloaded\"=excluded.\"downloaded\", \"completed\"=excluded.\"completed\", \"active\"=excluded.\"active\", \"updated\"=excluded.\"updated\"".to_string(),
+                "UPDATE \"users\" SET \"key\"=decode('ab', 'hex'), \"uploaded\"=1, \"downloaded\"=2, \"completed\"=3, \"active\"=1, \"updated\"=5 WHERE \"uuid\"=$1".to_string(),
+            ));
+        }
+
         #[test]
         fn test_limit_offset() {
             assert_eq!(database::limit_offset(DatabaseDrivers::sqlite3, 0, 100), "LIMIT 0, 100");

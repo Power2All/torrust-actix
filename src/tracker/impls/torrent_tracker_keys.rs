@@ -1,14 +1,11 @@
+use crate::common::common::current_time;
 use crate::stats::enums::stats_event::StatsEvent;
 use crate::tracker::structs::info_hash::InfoHash;
 use crate::tracker::structs::torrent_tracker::TorrentTracker;
 use log::info;
-use std::collections::btree_map::Entry;
+use std::collections::hash_map::Entry;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{
-    SystemTime,
-    UNIX_EPOCH
-};
 
 impl TorrentTracker {
     /// Loads all announce keys from the configured database into memory at startup.
@@ -30,8 +27,7 @@ impl TorrentTracker {
         if timeout == 0 {
             return 0;
         }
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-        i64::try_from(now.saturating_add(timeout)).unwrap_or(i64::MAX)
+        i64::try_from(current_time().saturating_add(timeout)).unwrap_or(i64::MAX)
     }
 
     /// Adds an announce key expiring `timeout` seconds from now (`0` = never).
@@ -53,7 +49,7 @@ impl TorrentTracker {
     /// Returns `true` when the key was newly inserted, `false` when it was refreshed.
     pub fn add_key_absolute(&self, hash: InfoHash, expiry: i64) -> bool
     {
-        let mut lock = self.keys.write();
+        let mut lock = self.keys.of(&hash).write();
         match lock.entry(hash) {
             Entry::Vacant(v) => {
                 self.update_stats(StatsEvent::Key, 1);
@@ -70,22 +66,23 @@ impl TorrentTracker {
     /// Returns the key and its expiry timestamp when the key exists.
     pub fn get_key(&self, hash: InfoHash) -> Option<(InfoHash, i64)>
     {
-        let lock = self.keys.read_recursive();
-        lock.get(&hash).map(|&data| (hash, data))
+        self.keys.of(&hash).read().get(&hash).map(|&data| (hash, data))
     }
 
     /// Returns a clone of the complete key table.
     pub fn get_keys(&self) -> BTreeMap<InfoHash, i64>
     {
-        let lock = self.keys.read_recursive();
-        lock.clone()
+        let mut all = BTreeMap::new();
+        for shard in self.keys.iter() {
+            all.extend(shard.read().iter().map(|(hash, &expiry)| (*hash, expiry)));
+        }
+        all
     }
 
     /// Removes an announce key; returns `true` when it existed.
     pub fn remove_key(&self, hash: InfoHash) -> bool
     {
-        let mut lock = self.keys.write();
-        if lock.remove(&hash).is_some() {
+        if self.keys.of(&hash).write().remove(&hash).is_some() {
             self.update_stats(StatsEvent::Key, -1);
             true
         } else {
@@ -97,16 +94,16 @@ impl TorrentTracker {
     /// announce/scrape). An expiry of `0` means the key never expires.
     pub fn check_key(&self, hash: InfoHash) -> bool
     {
-        let lock = self.keys.read_recursive();
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-        lock.get(&hash).is_some_and(|&key| key == 0 || u64::try_from(key).is_ok_and(|key| key > now))
+        let now = current_time();
+        self.keys.of(&hash).read().get(&hash).is_some_and(|&key| key == 0 || u64::try_from(key).is_ok_and(|key| key > now))
     }
 
     /// Removes all announce keys and resets the key counter statistic.
     pub fn clear_keys(&self)
     {
-        let mut lock = self.keys.write();
-        lock.clear();
+        // Every shard locked first, as in `clear_users`, so a concurrent add cannot skew the count.
+        let mut shards: Vec<_> = self.keys.iter().map(|shard| shard.write()).collect();
+        shards.iter_mut().for_each(|shard| shard.clear());
         self.set_stats(StatsEvent::Key, 0);
     }
 
@@ -117,21 +114,12 @@ impl TorrentTracker {
     /// Runs periodically from the key-cleanup task.
     pub fn clean_keys(&self)
     {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-        let mut keys_to_remove = Vec::new();
-        {
-            let lock = self.keys.read_recursive();
-            for (&hash, &key_time) in lock.iter() {
-                if key_time == 0 {
-                    continue;
-                }
-                if !u64::try_from(key_time).is_ok_and(|key_time| key_time > now) {
-                    keys_to_remove.push(hash);
-                }
-            }
-        }
-        for hash in keys_to_remove {
-            self.remove_key(hash);
+        let now = current_time();
+        for shard in self.keys.iter() {
+            let mut lock = shard.write();
+            let before = lock.len();
+            lock.retain(|_, &mut key_time| key_time == 0 || u64::try_from(key_time).is_ok_and(|key_time| key_time > now));
+            self.update_stats(StatsEvent::Key, -((before - lock.len()) as i64));
         }
     }
 }

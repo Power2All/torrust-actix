@@ -14,21 +14,6 @@ impl std::fmt::Debug for DynamicCertificateResolver {
 }
 
 impl DynamicCertificateResolver {
-    /// Creates a rustls certificate resolver that serves `server_id`'s certificate from the store.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CertificateError::ServerNotFound`] when no certificate is loaded for the server.
-    pub fn new(
-        store: Arc<CertificateStore>,
-        server_id: ServerIdentifier,
-    ) -> Result<Self, CertificateError> {
-        if store.get_certificate(&server_id).is_none() {
-            return Err(CertificateError::ServerNotFound(server_id.to_string()));
-        }
-        Ok(Self { store, server_id })
-    }
-
     /// Loads `cert_path`/`key_path` into `store` for `server_id` and returns a rustls config that
     /// serves them through a resolver, so `POST /api/certificate/reload` reaches new handshakes.
     ///
@@ -42,8 +27,17 @@ impl DynamicCertificateResolver {
         key_path: &str,
     ) -> Result<rustls::ServerConfig, CertificateError> {
         store.load_certificate(server_id.clone(), cert_path, key_path)?;
-        let resolver = Self::new(Arc::clone(store), server_id)?;
-        Ok(rustls::ServerConfig::builder().with_no_client_auth().with_cert_resolver(Arc::new(resolver)))
+        let resolver = Self { store: Arc::clone(store), server_id };
+        // `main` installs ring as the process default; the fallback is for callers that did not.
+        #[allow(deprecated)] // ponytail: rustls 0.23.48 deprecated ring (no post-quantum key exchange); moving to aws-lc-rs drops this
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+        Ok(rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default TLS versions")
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(resolver)))
     }
 
     /// Returns the key the next TLS handshake will be served. It is read from the store every

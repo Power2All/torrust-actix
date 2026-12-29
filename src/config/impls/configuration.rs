@@ -10,11 +10,6 @@ use crate::config::structs::cache_config::CacheConfig;
 use crate::config::structs::configuration::Configuration;
 use crate::config::structs::database_config::DatabaseConfig;
 use crate::config::structs::database_structure_config::DatabaseStructureConfig;
-use crate::config::structs::database_structure_config_blacklist::DatabaseStructureConfigBlacklist;
-use crate::config::structs::database_structure_config_keys::DatabaseStructureConfigKeys;
-use crate::config::structs::database_structure_config_torrents::DatabaseStructureConfigTorrents;
-use crate::config::structs::database_structure_config_users::DatabaseStructureConfigUsers;
-use crate::config::structs::database_structure_config_whitelist::DatabaseStructureConfigWhitelist;
 use crate::config::structs::http_trackers_config::HttpTrackersConfig;
 use crate::config::structs::sentry_config::SentryConfig;
 use crate::config::structs::tracker_config::TrackerConfig;
@@ -22,8 +17,10 @@ use crate::config::structs::udp_trackers_config::UdpTrackersConfig;
 use crate::database::enums::database_drivers::DatabaseDrivers;
 use crate::security::security::{
     generate_secure_api_key,
+    PUBLISHED_API_KEY,
     validate_api_key_strength
 };
+use clap::ValueEnum;
 use std::env;
 use std::io::Write;
 use std::thread::available_parallelism;
@@ -65,7 +62,9 @@ impl Configuration {
                 request_interval_minimum: 1800,
                 peers_timeout: 2700,
                 peers_cleanup_interval: 900,
-                peers_cleanup_threads: 256,
+                // Cleanup is a periodic scan, not a hot path: a few threads finish a pass over
+                // the 256 shards quickly, and lock fewer shards at once than one thread per shard.
+                peers_cleanup_threads: 4,
                 max_peers_per_torrent: 10_000,
                 max_rtc_pending_answers: 32,
                 max_torrents: 0,
@@ -93,16 +92,7 @@ impl Configuration {
                 rtc_compression_algorithm: CompressionAlgorithm::Lz4,
                 rtc_compression_level: 1,
             },
-            sentry_config: SentryConfig {
-                enabled: false,
-                dsn: String::new(),
-                debug: false,
-                sample_rate: 1.0,
-                max_breadcrumbs: 100,
-                attach_stacktrace: true,
-                send_default_pii: false,
-                traces_sample_rate: 1.0,
-            },
+            sentry_config: SentryConfig::default(),
             database: DatabaseConfig {
                 engine: DatabaseDrivers::sqlite3,
                 path: String::from("sqlite://data.db"),
@@ -115,50 +105,7 @@ impl Configuration {
                 chunk_size: 1000,
             },
             cache: None,
-            database_structure: DatabaseStructureConfig {
-                torrents: DatabaseStructureConfigTorrents {
-                    table_name: String::from("torrents"),
-                    column_infohash: String::from("infohash"),
-                    bin_type_infohash: true,
-                    column_seeds: String::from("seeds"),
-                    column_peers: String::from("peers"),
-                    column_completed: String::from("completed"),
-                    persistent: None
-                },
-                whitelist: DatabaseStructureConfigWhitelist {
-                    table_name: String::from("whitelist"),
-                    column_infohash: String::from("infohash"),
-                    bin_type_infohash: true,
-                    persistent: None
-                },
-                blacklist: DatabaseStructureConfigBlacklist {
-                    table_name: String::from("blacklist"),
-                    column_infohash: String::from("infohash"),
-                    bin_type_infohash: true,
-                    persistent: None
-                },
-                keys: DatabaseStructureConfigKeys {
-                    table_name: String::from("keys"),
-                    column_hash: String::from("hash"),
-                    bin_type_hash: true,
-                    column_timeout: String::from("timeout"),
-                    persistent: None
-                },
-                users: DatabaseStructureConfigUsers {
-                    table_name: String::from("users"),
-                    id_uuid: true,
-                    column_uuid: String::from("uuid"),
-                    column_id: "id".to_string(),
-                    column_active: String::from("active"),
-                    column_key: String::from("key"),
-                    bin_type_key: true,
-                    column_uploaded: String::from("uploaded"),
-                    column_downloaded: String::from("downloaded"),
-                    column_completed: String::from("completed"),
-                    column_updated: String::from("updated"),
-                    persistent: None
-                }
-            },
+            database_structure: DatabaseStructureConfig::default(),
             http_server: vec!(
                 HttpTrackersConfig {
                     enabled: true,
@@ -234,20 +181,10 @@ impl Configuration {
         env_override!("TRACKER__MAX_TORRENTS", config.tracker_config.max_torrents, num);
         env_override!("TRACKER__PROMETHEUS_ID", config.tracker_config.prometheus_id);
         if let Ok(value) = env::var("TRACKER__CLUSTER") {
-            config.tracker_config.cluster = match value.as_str() {
-                "standalone" => ClusterMode::standalone,
-                "master" => ClusterMode::master,
-                "slave" => ClusterMode::slave,
-                _ => ClusterMode::standalone
-            };
+            config.tracker_config.cluster = ClusterMode::from_str(&value, false).unwrap_or_default();
         }
         if let Ok(value) = env::var("TRACKER__CLUSTER_ENCODING") {
-            config.tracker_config.cluster_encoding = match value.as_str() {
-                "binary" => ClusterEncoding::binary,
-                "json" => ClusterEncoding::json,
-                "msgpack" => ClusterEncoding::msgpack,
-                _ => ClusterEncoding::binary
-            };
+            config.tracker_config.cluster_encoding = ClusterEncoding::from_str(&value, false).unwrap_or_default();
         }
         env_override!("TRACKER__CLUSTER_TOKEN", config.tracker_config.cluster_token);
         env_override!("TRACKER__CLUSTER_BIND_ADDRESS", config.tracker_config.cluster_bind_address);
@@ -288,12 +225,7 @@ impl Configuration {
         env_override!("DATABASE__UPDATE_PEERS", config.database.update_peers, bool);
         env_override!("DATABASE__PATH", config.database.path);
         if let Ok(value) = env::var("DATABASE__ENGINE") {
-            config.database.engine = match value.as_str() {
-                "sqlite3" => { DatabaseDrivers::sqlite3 }
-                "mysql" => { DatabaseDrivers::mysql }
-                "pgsql" => { DatabaseDrivers::pgsql }
-                _ => { DatabaseDrivers::sqlite3 }
-            };
+            config.database.engine = DatabaseDrivers::from_str(&value, false).unwrap_or(DatabaseDrivers::sqlite3);
         }
         env_override!("DATABASE__PERSISTENT_INTERVAL", config.database.persistent_interval, num);
         env_override!("DATABASE__CHUNK_SIZE", config.database.chunk_size, num);
@@ -305,11 +237,7 @@ impl Configuration {
             }
         }
         if let Ok(value) = env::var("CACHE__ENGINE") {
-            config.cache.get_or_insert_with(CacheConfig::default).engine = match value.as_str() {
-                "redis" => CacheEngine::redis,
-                "memcache" => CacheEngine::memcache,
-                _ => CacheEngine::redis
-            };
+            config.cache.get_or_insert_with(CacheConfig::default).engine = CacheEngine::from_str(&value, false).unwrap_or(CacheEngine::redis);
         }
         env_override!("CACHE__ADDRESS", config.cache.get_or_insert_with(CacheConfig::default).address);
         env_override!("CACHE__PREFIX", config.cache.get_or_insert_with(CacheConfig::default).prefix);
@@ -497,6 +425,10 @@ impl Configuration {
     ///
     /// Panics with a descriptive message on the first invalid value; called once at startup.
     pub fn validate(config: Configuration) {
+        assert!(
+            config.tracker_config.api_key != PUBLISHED_API_KEY,
+            "[VALIDATE CONFIG] api_key is the sample key from the torrust-actix repository, which anyone can read. Set your own (for example: head -c 32 /dev/urandom | base64), in the config or in TRACKER__API_KEY."
+        );
         if validate_api_key_strength(&config.tracker_config.api_key) {
             println!("[VALIDATE] API key strength: OK");
         } else {
@@ -581,9 +513,13 @@ impl Configuration {
                 // `ArrayQueue::new(0)` panics, and a queue shallower than one receive batch
                 // drops packets the backend has already read off the socket.
                 assert!(udp_server.parse_queue_size >= 1024, "[VALIDATE CONFIG] udp_server[{index}] parse_queue_size must be >= 1024");
-                if udp_server.simple_proxy_protocol && udp_server.proxy_addresses.is_empty() {
-                    eprintln!("[SECURITY WARNING] udp_server[{index}] simple_proxy_protocol=true with an empty proxy_addresses list: the SPP header is trusted from any sender, so anyone can choose the client address the tracker records. Set proxy_addresses to your load balancer addresses.");
-                }
+                // Trusting the header from anyone lets a sender name any client address, which
+                // also gets past the connection-ID check that stops the tracker reflecting
+                // replies at a forged source.
+                assert!(
+                    !udp_server.simple_proxy_protocol || !udp_server.proxy_addresses.is_empty(),
+                    "[VALIDATE CONFIG] udp_server[{index}] simple_proxy_protocol=true needs proxy_addresses: the addresses or CIDR ranges of your proxy (behind Cloudflare, the ranges at https://www.cloudflare.com/ips/)"
+                );
                 if udp_server.use_payload_ip && udp_server.proxy_addresses.is_empty() {
                     eprintln!("[SECURITY WARNING] udp_server[{index}] use_payload_ip=true with an empty proxy_addresses list: the announce IP field is honoured from any sender, so a client can have its peer entry point at a third party. Set proxy_addresses to your load balancer addresses.");
                 }
@@ -860,8 +796,8 @@ impl Configuration {
         remarks.insert(("database_structure.users", "column_active"), "# Optional: defaults to \"active\"");
         remarks.insert(("http_server", "trusted_proxy_ips"), "# Optional: defaults to [] -- source IPs allowed to set real_ip; empty trusts any sender, which allows IP spoofing");
         remarks.insert(("api_server", "trusted_proxy_ips"), "# Optional: defaults to [] -- source IPs allowed to set real_ip; empty trusts any sender, which allows IP spoofing");
-        remarks.insert(("udp_server", "proxy_addresses"), "# Optional: defaults to [] -- source IPs allowed to send a Simple Proxy Protocol header; empty trusts any sender");
-        remarks.insert(("udp_server", "parse_queue_size"), "# Optional: defaults to 65536 -- slots between the receive backend and the parse workers, preallocated at 312 bytes each (~20 MB)");
+        remarks.insert(("udp_server", "proxy_addresses"), "# Optional: defaults to [] -- source addresses or CIDR ranges allowed to send a Simple Proxy Protocol header; required with simple_proxy_protocol");
+        remarks.insert(("udp_server", "parse_queue_size"), "# Optional: defaults to 16384 -- slots between the receive threads and the workers with io_uring, RIO or in cluster slave mode, preallocated at 312 bytes each (~5 MB)");
         let mut section_remarks: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
         section_remarks.insert("sentry_config", "# Optional section: the entire [sentry_config] block can be omitted (defaults to disabled)");
         section_remarks.insert("database_structure.torrents", "# Optional section: omit to use default table/column names for torrents");

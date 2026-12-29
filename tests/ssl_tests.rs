@@ -3,7 +3,6 @@ mod common;
 use std::sync::Arc;
 use torrust_actix::ssl::enums::certificate_error::CertificateError;
 use torrust_actix::ssl::enums::server_identifier::ServerIdentifier;
-use torrust_actix::ssl::structs::certificate_paths::CertificatePaths;
 use torrust_actix::ssl::structs::certificate_store::CertificateStore;
 
 #[tokio::test]
@@ -70,16 +69,6 @@ async fn test_certificate_error_display() {
     assert!(err.to_string().contains("Key file not found"));
     let err = CertificateError::NoKeyFound;
     assert!(err.to_string().contains("No private key found"));
-}
-
-#[tokio::test]
-async fn test_certificate_paths() {
-    let paths = CertificatePaths {
-        cert_path: "/path/to/cert.pem".to_string(),
-        key_path: "/path/to/key.pem".to_string(),
-    };
-    assert_eq!(paths.cert_path, "/path/to/cert.pem");
-    assert_eq!(paths.key_path, "/path/to/key.pem");
 }
 
 #[tokio::test]

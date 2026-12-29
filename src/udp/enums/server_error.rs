@@ -14,6 +14,4 @@ pub enum ServerError {
     InvalidConnectionId,
     #[error("invalid authentication key")]
     PeerKeyNotValid,
-    #[error("bad request")]
-    BadRequest,
 }

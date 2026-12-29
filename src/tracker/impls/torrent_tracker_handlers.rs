@@ -7,16 +7,17 @@ use crate::security::security::{
     MAX_SCRAPE_TORRENTS
 };
 use crate::tracker::enums::announce_event::AnnounceEvent;
-use crate::tracker::enums::updates_action::UpdatesAction;
 use crate::tracker::structs::announce_query_request::AnnounceQueryRequest;
 use crate::tracker::structs::info_hash::InfoHash;
 use crate::tracker::structs::peer_id::PeerId;
+use crate::tracker::structs::peer_timestamp::PeerTimestamp;
 use crate::tracker::structs::rtc_data::RtcData;
 use crate::tracker::structs::scrape_query_request::ScrapeQueryRequest;
 use crate::tracker::structs::announce_entry::AnnounceEntry;
 use crate::tracker::structs::torrent_peer::TorrentPeer;
 use crate::tracker::structs::torrent_tracker::TorrentTracker;
-use crate::tracker::structs::torrent_update_data::TorrentUpdateData;
+use crate::tracker::structs::torrent_counts::TorrentCounts;
+use crate::tracker::structs::user_entry_item::MAX_USER_TOTAL;
 use crate::tracker::structs::user_id::UserId;
 use log::debug;
 use std::collections::BTreeMap;
@@ -35,14 +36,14 @@ impl TorrentTracker {
     /// # Errors
     ///
     /// Returns a [`CustomError`] describing the first missing or invalid field.
-    pub async fn validate_announce(&self, remote_addr: IpAddr, query: QueryMap) -> Result<AnnounceQueryRequest, CustomError>
+    pub async fn validate_announce(&self, remote_addr: IpAddr, query: QueryMap<'_>) -> Result<AnnounceQueryRequest, CustomError>
     {
         let transaction = crate::utils::sentry_tracing::start_trace_transaction("validate_announce", "tracker");
 
         let now = std::time::Instant::now();
 
         #[inline]
-        fn get_required_bytes<'a>(query: &'a QueryMap, field: &str, expected_len: Option<usize>) -> Result<&'a [u8], CustomError> {
+        fn get_required_bytes<'a>(query: &'a QueryMap<'_>, field: &str, expected_len: Option<usize>) -> Result<&'a [u8], CustomError> {
             let value = query.get(field)
                 .ok_or_else(|| CustomError::new(&format!("missing {field}")))?
                 .first()
@@ -50,11 +51,11 @@ impl TorrentTracker {
             if let Some(len) = expected_len && value.len() != len {
                 return Err(CustomError::new(&format!("invalid {field} size")));
             }
-            Ok(value.as_slice())
+            Ok(value)
         }
 
         #[inline]
-        fn parse_integer<T: std::str::FromStr>(query: &QueryMap, field: &str) -> Result<T, CustomError> {
+        fn parse_integer<T: std::str::FromStr>(query: &QueryMap<'_>, field: &str) -> Result<T, CustomError> {
             let bytes = get_required_bytes(query, field, None)?;
             let str_value = std::str::from_utf8(bytes)
                 .map_err(|_| CustomError::new(&format!("invalid {field}")))?;
@@ -108,11 +109,6 @@ impl TorrentTracker {
             .and_then(|v| v.first())
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
             .map(std::string::ToString::to_string);
-        let rtcrequest_bool = query.get("rtcrequest")
-            .and_then(|v| v.first())
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            .and_then(|s| s.parse::<u8>().ok())
-            .map(|v| v == 1);
         let rtcanswer_string = query.get("rtcanswer")
             .and_then(|v| v.first())
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
@@ -154,7 +150,6 @@ impl TorrentTracker {
             numwant: numwant_integer,
             rtctorrent: rtctorrent_bool,
             rtcoffer: rtcoffer_string,
-            rtcrequest: rtcrequest_bool,
             rtcanswer: rtcanswer_string,
             rtcanswerfor: rtcanswerfor_string,
         })
@@ -162,7 +157,8 @@ impl TorrentTracker {
 
     /// Applies a validated announce to the swarm and returns the response snapshot.
     ///
-    /// `Started`/`None` and `Completed` events insert or refresh the peer; `Stopped` removes it.
+    /// `Started`/`None` and `Completed` events insert or refresh the peer (`Completed` also counts a
+    /// finished download); `Stopped` removes it.
     /// When enabled, user statistics and the persistence/cache update queues are maintained as
     /// part of the same call. The returned [`AnnounceEntry`] carries bounded peer maps plus
     /// exact swarm counts for building the client response.
@@ -176,14 +172,12 @@ impl TorrentTracker {
         let transaction = crate::utils::sentry_tracing::start_trace_transaction("handle_announce", "tracker");
 
         let now = std::time::Instant::now();
-        let mut torrent_peer = TorrentPeer {
-            peer_id: announce_query.peer_id,
+        let torrent_peer = TorrentPeer {
             peer_addr: SocketAddr::new(announce_query.remote_addr, announce_query.port),
-            updated: std::time::Instant::now(),
+            updated: PeerTimestamp::now(),
             uploaded: NumberOfBytes(announce_query.uploaded as i64),
             downloaded: NumberOfBytes(announce_query.downloaded as i64),
             left: NumberOfBytes(announce_query.left as i64),
-            event: AnnounceEvent::None,
             key: announce_query.key,
             rtc_data: if announce_query.rtctorrent.unwrap_or(false) {
                 Some(Box::new(RtcData::new(announce_query.rtcoffer.as_deref())))
@@ -216,147 +210,80 @@ impl TorrentTracker {
                 sdp_offer
             );
         }
-        let is_torrents_persistent = data.config.database_structure.torrents.persistent.unwrap_or(data.config.database.persistent);
-        let is_users_persistent = data.config.database_structure.users.persistent.unwrap_or(data.config.database.persistent);
-        let is_persistent = is_torrents_persistent;
-        let cache_enabled = data.config.cache.as_ref().is_some_and(|c| c.enabled);
-        let needs_update = is_torrents_persistent || cache_enabled;
+        let is_persistent = data.config.database_structure.torrents.persistent.unwrap_or(data.config.database.persistent);
+        // A user change is queued when something reads it: the database, or the cache (`<prefix>u:<id>`).
+        // Torrent changes are queued by `add_torrent_peer` / `remove_torrent_peer` themselves.
+        let users_need_update = data.config.database_structure.users.persistent.unwrap_or(data.config.database.persistent) || data.cache.is_some();
         let users_enabled = data.config.tracker_config.users_enabled;
         let result = match announce_query.event {
-            AnnounceEvent::Started | AnnounceEvent::None => {
-                torrent_peer.event = AnnounceEvent::Started;
+            AnnounceEvent::Started | AnnounceEvent::None | AnnounceEvent::Completed => {
+                let completed = announce_query.event == AnnounceEvent::Completed;
                 debug!("[HANDLE ANNOUNCE] Adding to infohash {} peerid {}", announce_query.info_hash, announce_query.peer_id);
-                let is_rtctorrent = announce_query.rtctorrent.unwrap_or(false);
                 // A refused announce returns before any of the work below. Queueing a
                 // persistence or cache update for an info-hash the tracker declined to hold
                 // would just move an announce flood from memory into the database, and crediting
-                // user activity for it would grow `torrents_active` just as unboundedly.
+                // user activity (`completed` in particular) would grow `torrents_active` just as
+                // unboundedly.
                 let Some(torrent_entry) = data.add_torrent_peer(
                     announce_query.info_hash,
                     announce_query.peer_id,
                     torrent_peer,
-                    false
+                    completed
                 ) else {
                     return Err(CustomError::new("torrent limit reached"));
                 };
-                let torrent_entry = if is_rtctorrent {
+                let torrent_entry = if announce_query.rtctorrent.unwrap_or(false) {
                     data.get_rtctorrent_peers(
                         announce_query.info_hash,
-                        announce_query.left == 0,
+                        completed || announce_query.left == 0,
                         announce_query.peer_id
                     )
                 } else {
                     torrent_entry
                 };
-                if needs_update {
-                    let _ = data.add_torrent_update(
-                        announce_query.info_hash,
-                        TorrentUpdateData::from(&torrent_entry),
-                        UpdatesAction::Add
-                    );
-                }
                 if users_enabled && let Some(user_id) = user_key {
                     let timestamp = crate::common::common::current_time();
-                    if let Some(user) = data.update_user_on_announce(user_id, is_users_persistent, |user| {
+                    data.update_user_on_announce(user_id, users_need_update, |user| {
                         user.updated = timestamp;
-                        user.torrents_active.insert(announce_query.info_hash, timestamp);
-                    }) {
-                        data.add_user_update(user_id, user, UpdatesAction::Add);
-                    }
+                        if completed {
+                            user.completed = user.completed.saturating_add(1);
+                        } else {
+                            user.torrents_active.insert(announce_query.info_hash, timestamp);
+                        }
+                    });
                 }
                 let elapsed = now.elapsed();
-                debug!("[PERF] Announce Started handling took: {elapsed:?}");
+                debug!("[PERF] Announce {:?} handling took: {elapsed:?}", announce_query.event);
                 Ok(torrent_entry)
             }
             AnnounceEvent::Stopped => {
                 debug!("[HANDLE ANNOUNCE] Removing from infohash {} peerid {}", announce_query.info_hash, announce_query.peer_id);
-                let torrent_entry = match data.remove_torrent_peer(
+                let (removed, remaining) = data.remove_torrent_peer(
                     announce_query.info_hash,
                     announce_query.peer_id,
                     is_persistent,
                     false,
                     Some((announce_query.remote_addr, announce_query.key))
-                ) {
-                    (true, Some(new_torrent)) => {
-                        if users_enabled && let Some(user_id) = user_key {
-                            let timestamp = crate::common::common::current_time();
-                            if let Some(user) = data.update_user_on_announce(user_id, is_users_persistent, |user| {
-                                // Both values are whatever the client claims, so they saturate
-                                // rather than wrap: the release profile turns overflow checks
-                                // off, and a peer reporting u64::MAX would otherwise roll the
-                                // running total back over zero.
-                                user.uploaded = user.uploaded.saturating_add(announce_query.uploaded);
-                                user.downloaded = user.downloaded.saturating_add(announce_query.downloaded);
-                                user.updated = timestamp;
-                                user.torrents_active.remove(&announce_query.info_hash);
-                            }) {
-                                data.add_user_update(user_id, user, UpdatesAction::Add);
-                            }
-                        }
-                        if needs_update {
-                            let _ = data.add_torrent_update(
-                                announce_query.info_hash,
-                                TorrentUpdateData::from(&new_torrent),
-                                UpdatesAction::Add
-                            );
-                        }
-                        new_torrent
-                    }
-                    // The swarm emptied and the torrent was dropped: without this its last counts
-                    // stayed in the cache until the TTL ran out.
-                    (true, None) => {
-                        if needs_update {
-                            data.add_torrent_update(announce_query.info_hash, TorrentUpdateData::default(), UpdatesAction::Remove);
-                        }
-                        AnnounceEntry::default()
-                    }
-                    (false, _) => AnnounceEntry::default()
-                };
+                );
+                // Credited whether or not the swarm survived: the last peer's `stopped` used to
+                // drop its session totals along with the torrent.
+                if removed && users_enabled && let Some(user_id) = user_key {
+                    let timestamp = crate::common::common::current_time();
+                    data.update_user_on_announce(user_id, users_need_update, |user| {
+                        // Both values are whatever the client claims, so they saturate
+                        // rather than wrap, and stop at what the database can store: a
+                        // larger total would fail every later save (PostgreSQL) or stop
+                        // the tracker from loading its users at boot (SQLite).
+                        user.uploaded = user.uploaded.saturating_add(announce_query.uploaded).min(MAX_USER_TOTAL);
+                        user.downloaded = user.downloaded.saturating_add(announce_query.downloaded).min(MAX_USER_TOTAL);
+                        user.updated = timestamp;
+                        user.torrents_active.remove(&announce_query.info_hash);
+                    });
+                }
+                // `None` when the peer was not removed, or the swarm emptied and was dropped.
+                let torrent_entry = remaining.unwrap_or_default();
                 let elapsed = now.elapsed();
                 debug!("[PERF] Announce Stopped handling took: {elapsed:?}");
-                Ok(torrent_entry)
-            }
-            AnnounceEvent::Completed => {
-                torrent_peer.event = AnnounceEvent::Completed;
-                debug!("[HANDLE ANNOUNCE] Adding to infohash {} peerid {}", announce_query.info_hash, announce_query.peer_id);
-                let is_rtctorrent = announce_query.rtctorrent.unwrap_or(false);
-                // See the `Started` arm: a refused announce must not reach the update queue or
-                // the user counters, and `completed` in particular must not be credited.
-                let Some(torrent_entry) = data.add_torrent_peer(
-                    announce_query.info_hash,
-                    announce_query.peer_id,
-                    torrent_peer,
-                    true
-                ) else {
-                    return Err(CustomError::new("torrent limit reached"));
-                };
-                let torrent_entry = if is_rtctorrent {
-                    data.get_rtctorrent_peers(
-                        announce_query.info_hash,
-                        true,
-                        announce_query.peer_id
-                    )
-                } else {
-                    torrent_entry
-                };
-                if needs_update {
-                    let _ = data.add_torrent_update(
-                        announce_query.info_hash,
-                        TorrentUpdateData::from(&torrent_entry),
-                        UpdatesAction::Add
-                    );
-                }
-                if users_enabled && let Some(user_id) = user_key {
-                    let timestamp = crate::common::common::current_time();
-                    if let Some(user) = data.update_user_on_announce(user_id, is_users_persistent, |user| {
-                        user.completed = user.completed.saturating_add(1);
-                        user.updated = timestamp;
-                    }) {
-                        data.add_user_update(user_id, user, UpdatesAction::Add);
-                    }
-                }
-                let elapsed = now.elapsed();
-                debug!("[PERF] Announce Completed handling took: {elapsed:?}");
                 Ok(torrent_entry)
             }
         };
@@ -379,7 +306,7 @@ impl TorrentTracker {
     /// # Errors
     ///
     /// Returns a [`CustomError`] when no info-hash is supplied or one has an invalid length.
-    pub async fn validate_scrape(&self, query: QueryMap) -> Result<ScrapeQueryRequest, CustomError>
+    pub async fn validate_scrape(&self, query: QueryMap<'_>) -> Result<ScrapeQueryRequest, CustomError>
     {
         let now = std::time::Instant::now();
         match query.get("info_hash") {
@@ -394,7 +321,7 @@ impl TorrentTracker {
                     if hash.len() != 20 {
                         return Err(CustomError::new("an invalid info_hash was given"));
                     }
-                    info_hash_vec.push(InfoHash::from(hash.as_slice()));
+                    info_hash_vec.push(InfoHash::from(&**hash));
                 }
                 let elapsed = now.elapsed();
                 debug!("[PERF] Scrape validation took: {elapsed:?}");
@@ -406,17 +333,14 @@ impl TorrentTracker {
     /// Returns the seed/peer/completed counters for every requested info-hash.
     ///
     /// Unknown torrents yield all-zero counts, matching BEP 48 expectations.
-    pub async fn handle_scrape(&self, data: Arc<TorrentTracker>, scrape_query: &ScrapeQueryRequest) -> BTreeMap<InfoHash, crate::tracker::structs::torrent_counts::TorrentCounts>
+    pub async fn handle_scrape(&self, data: Arc<TorrentTracker>, scrape_query: &ScrapeQueryRequest) -> BTreeMap<InfoHash, TorrentCounts>
     {
         let transaction = crate::utils::sentry_tracing::start_trace_transaction("handle_scrape", "tracker");
 
         let now = std::time::Instant::now();
         let result = scrape_query.info_hash.iter()
             .map(|&info_hash| {
-                let counts = data.get_torrent_counts(info_hash).unwrap_or(crate::tracker::structs::torrent_counts::TorrentCounts {
-                    seeds_ipv4: 0, seeds_ipv6: 0, peers_ipv4: 0, peers_ipv6: 0, rtc_seeds: 0, rtc_peers: 0, completed: 0,
-                });
-                (info_hash, counts)
+                (info_hash, data.get_torrent_counts(info_hash).unwrap_or_default())
             })
             .collect();
         let elapsed = now.elapsed();

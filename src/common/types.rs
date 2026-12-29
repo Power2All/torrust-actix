@@ -1,7 +1,9 @@
 use crate::tracker::types::ahash_map::AHashMap;
 use smallvec::SmallVec;
+use std::borrow::Cow;
 
-pub type QueryValues = SmallVec<[Vec<u8>; 1]>;
+/// A key's values, borrowed from the query string unless decoding had to change them.
+pub type QueryValues<'a> = SmallVec<[Cow<'a, [u8]>; 1]>;
 
 /// A parsed URL query string.
 ///
@@ -11,4 +13,4 @@ pub type QueryValues = SmallVec<[Vec<u8>; 1]>;
 /// process-wide `OnceBox`. "Fixed" means identical across every map *within one run*, not
 /// hardcoded — two runs of this binary hash the same info-hash to different values, so colliding
 /// keys cannot be worked out ahead of time.
-pub type QueryMap = AHashMap<String, QueryValues>;
+pub type QueryMap<'a> = AHashMap<Cow<'a, str>, QueryValues<'a>>;

@@ -17,13 +17,13 @@ pub(crate) fn default_max_peers_per_torrent() -> u64 { 10_000 }
 /// Serde default cap on SDP answers queued for one RtcTorrent peer: `32`.
 pub(crate) fn default_max_rtc_pending_answers() -> u64 { 32 }
 pub(crate) fn default_max_torrents() -> u64 { 0 }
-/// Serde default depth of the UDP receive-to-parse queue: `65536` slots.
+/// Serde default depth of the UDP receive-to-parse queue: `16384` slots.
 ///
-/// `ArrayQueue` allocates its whole ring up front, and a `UdpPacket` is 312 bytes, so this
-/// reserves ~20 MB per UDP listener. It was 1,000,000 (~312 MB per listener, doubled when an
-/// IPv4 and an IPv6 server both run) — far more buffer than is useful, since a queue that deep
-/// only hoards packets the parse workers were never going to catch up on.
-pub(crate) fn default_parse_queue_size() -> usize { 65_536 }
+/// `ArrayQueue` allocates its whole ring up front, and a slot is 312 bytes, so this reserves
+/// ~5 MB per UDP listener. It was 1,000,000 (~312 MB per listener), then 65536 (~20 MB, half of
+/// an idle tracker's memory) — more buffer than is useful, since a queue that deep only hoards
+/// packets the parse workers were never going to catch up on.
+pub(crate) fn default_parse_queue_size() -> usize { 16_384 }
 /// Serde default Prometheus metric namespace: `torrust_actix`.
 pub(crate) fn default_prometheus_id() -> String { String::from("torrust_actix") }
 /// Serde default cluster mode: standalone (no clustering).

@@ -8,7 +8,7 @@ use crate::tracker::enums::updates_action::UpdatesAction;
 use crate::tracker::structs::info_hash::InfoHash;
 use crate::tracker::structs::peer_id::PeerId;
 use crate::tracker::structs::torrent_entry::TorrentEntry;
-use crate::tracker::structs::torrent_update_data::TorrentUpdateData;
+use crate::tracker::structs::torrent_counts::TorrentCounts;
 use actix_web::http::header::ContentType;
 use actix_web::web::Data;
 use actix_web::{
@@ -142,7 +142,7 @@ pub async fn api_service_torrent_delete(request: HttpRequest, path: web::Path<St
         Err(response) => return *response,
     };
     if data.torrent_tracker.config.database_structure.torrents.persistent.unwrap_or(data.torrent_tracker.config.database.persistent) {
-        let _ = data.torrent_tracker.add_torrent_update(info_hash, TorrentUpdateData::default(), UpdatesAction::Remove);
+        let _ = data.torrent_tracker.add_torrent_update(info_hash, TorrentCounts::default(), UpdatesAction::Remove);
     }
     match data.torrent_tracker.remove_torrent(info_hash) {
         None => HttpResponse::NotModified().content_type(ContentType::json()).json(json!({"status": "unknown info_hash"})),
@@ -171,7 +171,7 @@ pub async fn api_service_torrents_delete(request: HttpRequest, payload: web::Pay
     let mut torrents_output = HashMap::with_capacity(validated.len());
     for (info, info_hash) in validated {
         if data.torrent_tracker.config.database_structure.torrents.persistent.unwrap_or(data.torrent_tracker.config.database.persistent) {
-            let _ = data.torrent_tracker.add_torrent_update(info_hash, TorrentUpdateData::default(), UpdatesAction::Remove);
+            let _ = data.torrent_tracker.add_torrent_update(info_hash, TorrentCounts::default(), UpdatesAction::Remove);
         }
         let status = match data.torrent_tracker.remove_torrent(info_hash) {
             None => json!({"status": "unknown info_hash"}),
@@ -203,11 +203,11 @@ pub fn api_service_torrents_return_torrent_json(torrent: TorrentEntry) -> Value
         })
     };
     let seeds: Vec<Value> = torrent.seeds.iter()
-        .chain(torrent.seeds_ipv6.iter())
+        .chain(torrent.seeds_ipv6().iter())
         .map(process_peer_entry)
         .collect();
     let peers: Vec<Value> = torrent.peers.iter()
-        .chain(torrent.peers_ipv6.iter())
+        .chain(torrent.peers_ipv6().iter())
         .map(process_peer_entry)
         .collect();
     let elapsed_ms = torrent.updated.elapsed().as_millis();

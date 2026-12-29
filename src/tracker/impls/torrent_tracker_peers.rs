@@ -9,7 +9,13 @@ use crate::tracker::structs::torrent_entry::TorrentEntry;
 use crate::tracker::structs::torrent_peer::TorrentPeer;
 use crate::tracker::structs::torrent_peers::TorrentPeers;
 use crate::tracker::structs::torrent_tracker::TorrentTracker;
+use crate::tracker::enums::updates_action::UpdatesAction;
+use crate::tracker::structs::torrent_counts::TorrentCounts;
 use crate::tracker::types::peer_map::PeerMap;
+use parking_lot::{
+    RwLock,
+    RwLockWriteGuard
+};
 use log::{
     debug,
     info
@@ -78,11 +84,11 @@ impl TorrentTracker {
         use std::sync::atomic::Ordering;
         let cap = self.config.tracker_config.max_torrents;
         if cap == 0 {
-            self.stats.torrents.fetch_add(1, Ordering::Release);
+            self.stats.base.torrents.fetch_add(1, Ordering::Release);
             return true;
         }
-        self.stats.torrents
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        self.stats.base.torrents
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 ((current as u64) < cap).then_some(current + 1)
             })
             .is_ok()
@@ -102,17 +108,17 @@ impl TorrentTracker {
             match ip_type {
                 TorrentPeersType::All => {
                     returned_data.seeds_ipv4 = self.get_peers(&data.seeds, TorrentPeersType::IPv4, self_peer_id, amount);
-                    returned_data.seeds_ipv6 = self.get_peers(&data.seeds_ipv6, TorrentPeersType::IPv6, self_peer_id, amount);
+                    returned_data.seeds_ipv6 = self.get_peers(data.seeds_ipv6(), TorrentPeersType::IPv6, self_peer_id, amount);
                     returned_data.peers_ipv4 = self.get_peers(&data.peers, TorrentPeersType::IPv4, self_peer_id, amount);
-                    returned_data.peers_ipv6 = self.get_peers(&data.peers_ipv6, TorrentPeersType::IPv6, self_peer_id, amount);
+                    returned_data.peers_ipv6 = self.get_peers(data.peers_ipv6(), TorrentPeersType::IPv6, self_peer_id, amount);
                 }
                 TorrentPeersType::IPv4 => {
                     returned_data.seeds_ipv4 = self.get_peers(&data.seeds, TorrentPeersType::IPv4, self_peer_id, amount);
                     returned_data.peers_ipv4 = self.get_peers(&data.peers, TorrentPeersType::IPv4, self_peer_id, amount);
                 }
                 TorrentPeersType::IPv6 => {
-                    returned_data.seeds_ipv6 = self.get_peers(&data.seeds_ipv6, TorrentPeersType::IPv6, self_peer_id, amount);
-                    returned_data.peers_ipv6 = self.get_peers(&data.peers_ipv6, TorrentPeersType::IPv6, self_peer_id, amount);
+                    returned_data.seeds_ipv6 = self.get_peers(data.seeds_ipv6(), TorrentPeersType::IPv6, self_peer_id, amount);
+                    returned_data.peers_ipv6 = self.get_peers(data.peers_ipv6(), TorrentPeersType::IPv6, self_peer_id, amount);
                 }
             }
             returned_data
@@ -151,6 +157,10 @@ impl TorrentTracker {
     /// previous classification of the same peer id is removed first so statistics stay exact.
     /// Pending RTC answers survive re-announces. Set `completed` to also count a finished download.
     ///
+    /// When torrents are persistent or a cache is on, the torrent's new counts are queued for the
+    /// next flush before its lock is released, so the queue receives one torrent's updates in the
+    /// order they happened and an older snapshot can never replace a newer one.
+    ///
     /// Returns a bounded [`AnnounceEntry`] snapshot for building the response, or `None` when
     /// the announce named an untracked info-hash and `max_torrents` is already reached.
     ///
@@ -159,138 +169,109 @@ impl TorrentTracker {
     /// updates for an info-hash this tracker deliberately declined to hold.
     pub fn add_torrent_peer(&self, info_hash: InfoHash, peer_id: PeerId, torrent_peer: TorrentPeer, completed: bool) -> Option<AnnounceEntry>
     {
-        let shard = self.torrents_sharding.shard_for(info_hash);
-        let mut lock = shard.write();
-        match lock.entry(info_hash) {
-            Entry::Vacant(v) => {
-                // Claims the slot and bumps the torrent counter in one step; the insert below
-                // cannot fail, so the claim is never released.
-                if !self.try_claim_torrent_slot() {
-                    debug!("[PEERS] Refusing new torrent {info_hash}: max_torrents reached");
-                    return None;
-                }
-                let mut torrent_entry = TorrentEntry {
-                    seeds: PeerMap::default(),
-                    seeds_ipv6: PeerMap::default(),
-                    peers: PeerMap::default(),
-                    peers_ipv6: PeerMap::default(),
-                    rtc_seeds: PeerMap::default(),
-                    rtc_peers: PeerMap::default(),
-                    completed: 0,
-                    updated: std::time::Instant::now()
-                };
-                if completed && torrent_peer.left == NumberOfBytes(0) {
-                    self.update_stats(StatsEvent::Completed, 1);
-                    torrent_entry.completed = 1;
-                }
-                if torrent_peer.is_rtctorrent() {
-                    if torrent_peer.left == NumberOfBytes(0) {
-                        self.update_stats(StatsEvent::Seeds, 1);
-                        torrent_entry.rtc_seeds.insert(peer_id, torrent_peer);
-                    } else {
-                        self.update_stats(StatsEvent::Peers, 1);
-                        torrent_entry.rtc_peers.insert(peer_id, torrent_peer);
+        // Decided before the lock and before `torrent_peer` moves into the map.
+        let snapshot = if torrent_peer.is_rtctorrent() {
+            SnapshotMaps::Counts
+        } else {
+            SnapshotMaps::Bt { ipv6: torrent_peer.peer_addr.is_ipv6(), seeds: torrent_peer.left != NumberOfBytes(0) }
+        };
+        let shard_lock = self.torrents_sharding.shard_for(info_hash);
+        let shard = {
+            let shard = shard_lock.read();
+            if shard.contains_key(&info_hash) {
+                shard
+            } else {
+                drop(shard);
+                let mut shard = shard_lock.write();
+                if let Entry::Vacant(v) = shard.entry(info_hash) {
+                    // Claims the slot and bumps the torrent counter in one step; the insert
+                    // cannot fail, so the claim is never released.
+                    if !self.try_claim_torrent_slot() {
+                        debug!("[PEERS] Refusing new torrent {info_hash}: max_torrents reached");
+                        return None;
                     }
-                } else if torrent_peer.left == NumberOfBytes(0) {
-                    self.update_stats(StatsEvent::Seeds, 1);
-                    if torrent_peer.peer_addr.is_ipv4() {
-                        torrent_entry.seeds.insert(peer_id, torrent_peer);
-                    } else {
-                        torrent_entry.seeds_ipv6.insert(peer_id, torrent_peer);
-                    }
-                } else {
-                    self.update_stats(StatsEvent::Peers, 1);
-                    if torrent_peer.peer_addr.is_ipv4() {
-                        torrent_entry.peers.insert(peer_id, torrent_peer);
-                    } else {
-                        torrent_entry.peers_ipv6.insert(peer_id, torrent_peer);
-                    }
+                    v.insert(RwLock::new(TorrentEntry::new()));
                 }
-                let snapshot = AnnounceEntry::from_entry(&torrent_entry, SnapshotMaps::Bt);
-                v.insert(torrent_entry);
-                Some(snapshot)
+                RwLockWriteGuard::downgrade(shard)
             }
-            Entry::Occupied(mut o) => {
-                let entry = o.get_mut();
-                // Another client reusing this peer id leaves the stored peer alone, and still gets
-                // its peer list; see `TorrentPeer::is_same_client`. A stored peer that has missed two
-                // announce intervals is no longer defended: a live client re-announces every interval,
-                // so none can be taken over, while a client without a `key` that changed address gets
-                // through on its second announce from there instead of waiting out the peer timeout.
-                let stale_after = std::time::Duration::from_secs(self.config.tracker_config.request_interval.saturating_mul(2));
-                if find_peer(entry, &peer_id).is_some_and(|stored| {
-                    !stored.is_same_client(torrent_peer.peer_addr.ip(), torrent_peer.key) && stored.updated.elapsed() <= stale_after
-                }) {
-                    return Some(AnnounceEntry::from_entry(entry, SnapshotMaps::Bt));
-                }
-                // Both families are cleared regardless of the address this announce arrived on:
-                // a peer that switches between IPv4 and IPv6 would otherwise stay in the map it
-                // left, counted twice and served to clients at a stale address. `remove_torrent_peer`
-                // already sweeps both, and the completion check below reads `seeds_removed` to
-                // decide whether this peer was already seeding.
-                let seeds_removed = i64::from(entry.seeds.swap_remove(&peer_id).is_some())
-                    + i64::from(entry.seeds_ipv6.swap_remove(&peer_id).is_some());
-                let peers_removed = i64::from(entry.peers.swap_remove(&peer_id).is_some())
-                    + i64::from(entry.peers_ipv6.swap_remove(&peer_id).is_some());
-                let old_rtc_pending_answers = entry.rtc_seeds.get(&peer_id)
-                    .or_else(|| entry.rtc_peers.get(&peer_id))
-                    .and_then(|p| p.rtc_data.as_ref())
-                    .map(|rtc| rtc.pending_answers.clone())
-                    .unwrap_or_default();
-                let was_rtc_seed = entry.rtc_seeds.swap_remove(&peer_id).is_some();
-                let was_rtc_peer = entry.rtc_peers.swap_remove(&peer_id).is_some();
-                if seeds_removed > 0 {
-                    self.update_stats(StatsEvent::Seeds, -seeds_removed);
-                }
-                if peers_removed > 0 {
-                    self.update_stats(StatsEvent::Peers, -peers_removed);
-                }
-                if was_rtc_seed {
-                    self.update_stats(StatsEvent::Seeds, -1);
-                }
-                if was_rtc_peer {
-                    self.update_stats(StatsEvent::Peers, -1);
-                }
-                // Count a download only when this peer actually crosses into seeding. `completed`
-                // comes from a client-supplied `event=completed`, and this used to fire on every
-                // such announce with no `left == 0` check (unlike the vacant branch above), so a
-                // single client could drive the figure up without limit — silently wrapping,
-                // since the release profile disables overflow checks.
-                if completed && torrent_peer.left == NumberOfBytes(0) && seeds_removed == 0 && !was_rtc_seed {
-                    self.update_stats(StatsEvent::Completed, 1);
-                    entry.completed = entry.completed.saturating_add(1);
-                }
-                let cap = self.peer_cap();
-                if torrent_peer.is_rtctorrent() {
-                    let is_seed = torrent_peer.left == NumberOfBytes(0);
-                    let mut new_peer = torrent_peer;
-                    if !old_rtc_pending_answers.is_empty()
-                        && let Some(ref mut rtc) = new_peer.rtc_data {
-                        rtc.pending_answers = old_rtc_pending_answers;
-                    }
-                    let target = if is_seed { &mut entry.rtc_seeds } else { &mut entry.rtc_peers };
-                    let evicted = enforce_peer_cap(target, peer_id, cap);
-                    target.insert(peer_id, new_peer);
-                    let event = if is_seed { StatsEvent::Seeds } else { StatsEvent::Peers };
-                    self.update_stats(event, 1 - evicted);
-                } else {
-                    let is_seed = torrent_peer.left == NumberOfBytes(0);
-                    let is_ipv4 = torrent_peer.peer_addr.is_ipv4();
-                    let target = match (is_seed, is_ipv4) {
-                        (true, true) => &mut entry.seeds,
-                        (true, false) => &mut entry.seeds_ipv6,
-                        (false, true) => &mut entry.peers,
-                        (false, false) => &mut entry.peers_ipv6,
-                    };
-                    let evicted = enforce_peer_cap(target, peer_id, cap);
-                    target.insert(peer_id, torrent_peer);
-                    let event = if is_seed { StatsEvent::Seeds } else { StatsEvent::Peers };
-                    self.update_stats(event, 1 - evicted);
-                }
-                entry.updated = std::time::Instant::now();
-                Some(AnnounceEntry::from_entry(entry, SnapshotMaps::Bt))
-            }
+        };
+        let mut entry_lock = shard[&info_hash].write();
+        let entry = &mut *entry_lock;
+        // Another client reusing this peer id leaves the stored peer alone, and still gets
+        // its peer list; see `TorrentPeer::is_same_client`. A stored peer that has missed two
+        // announce intervals is no longer defended: a live client re-announces every interval,
+        // so none can be taken over, while a client without a `key` that changed address gets
+        // through on its second announce from there instead of waiting out the peer timeout.
+        let stale_after = std::time::Duration::from_secs(self.config.tracker_config.request_interval.saturating_mul(2));
+        if find_peer(entry, &peer_id).is_some_and(|stored| {
+            !stored.is_same_client(torrent_peer.peer_addr.ip(), torrent_peer.key) && stored.updated.elapsed() <= stale_after
+        }) {
+            return Some(self.announce_snapshot(info_hash, entry, snapshot));
         }
+        let old_rtc_pending_answers = entry.rtc_seeds().get(&peer_id)
+            .or_else(|| entry.rtc_peers().get(&peer_id))
+            .and_then(|p| p.rtc_data.as_ref())
+            .map(|rtc| rtc.pending_answers.clone())
+            .unwrap_or_default();
+        // Every map is cleared regardless of the address this announce arrived on: a peer that
+        // switches between IPv4 and IPv6 would otherwise stay in the map it left, counted twice
+        // and served to clients at a stale address. The completion check below reads
+        // `seeds_removed` to decide whether this peer was already seeding.
+        let (seeds_removed, peers_removed) = entry.remove_peer(&peer_id);
+        // Count a download only when this peer actually crosses into seeding. `completed`
+        // comes from a client-supplied `event=completed`, so without the checks a single client
+        // could drive the figure up without limit.
+        if completed && torrent_peer.left == NumberOfBytes(0) && seeds_removed == 0 {
+            self.update_stats(StatsEvent::Completed, 1);
+            entry.completed = entry.completed.saturating_add(1);
+        }
+        let cap = self.peer_cap();
+        let is_seed = torrent_peer.left == NumberOfBytes(0);
+        let target = if torrent_peer.is_rtctorrent() {
+            let extra = entry.extra_mut();
+            if is_seed { &mut extra.rtc_seeds } else { &mut extra.rtc_peers }
+        } else {
+            match (is_seed, torrent_peer.peer_addr.is_ipv4()) {
+                (true, true) => &mut entry.seeds,
+                (true, false) => &mut entry.extra_mut().seeds_ipv6,
+                (false, true) => &mut entry.peers,
+                (false, false) => &mut entry.extra_mut().peers_ipv6,
+            }
+        };
+        let mut new_peer = torrent_peer;
+        if !old_rtc_pending_answers.is_empty()
+            && let Some(ref mut rtc) = new_peer.rtc_data {
+            rtc.pending_answers = old_rtc_pending_answers;
+        }
+        let evicted = enforce_peer_cap(target, peer_id, cap);
+        target.insert(peer_id, new_peer);
+        // Net changes only: a re-announce removes and re-adds the same peer, which nets to zero
+        // and so leaves the counters every announce thread shares alone.
+        let added = 1 - evicted;
+        self.update_stats(StatsEvent::Seeds, if is_seed { added } else { 0 } - seeds_removed);
+        self.update_stats(StatsEvent::Peers, if is_seed { 0 } else { added } - peers_removed);
+        entry.updated = std::time::Instant::now();
+        Some(self.announce_snapshot(info_hash, entry, snapshot))
+    }
+
+    /// `true` when torrent changes are queued for the database or the cache.
+    #[inline]
+    pub fn queues_torrent_updates(&self) -> bool
+    {
+        self.config.database_structure.torrents.persistent.unwrap_or(self.config.database.persistent)
+            || self.config.cache.as_ref().is_some_and(|c| c.enabled)
+    }
+
+    /// Takes the announce snapshot of a locked torrent and queues its counts when updates are
+    /// queued at all. Called with the torrent still locked; see `add_torrent_peer`.
+    #[inline]
+    fn announce_snapshot(&self, info_hash: InfoHash, entry: &TorrentEntry, maps: SnapshotMaps) -> AnnounceEntry
+    {
+        let snapshot = AnnounceEntry::from_entry(entry, maps);
+        if self.queues_torrent_updates() {
+            self.add_torrent_update(info_hash, snapshot.counts, UpdatesAction::Add);
+        }
+        snapshot
     }
 
     /// Removes a peer from a torrent. Returns `(existed, remaining)` where `existed` is true
@@ -301,57 +282,57 @@ impl TorrentTracker {
     /// `requester` is the IP and announce key of a client's `stopped`; the peer is then only removed
     /// when that client is the one stored (`TorrentPeer::is_same_client`). `None` removes it
     /// unconditionally, for the tracker's own cleanup.
+    ///
+    /// Queues the torrent's new counts, or its removal, like `add_torrent_peer`.
     pub fn remove_torrent_peer(&self, info_hash: InfoHash, peer_id: PeerId, persistent: bool, cleanup: bool, requester: Option<(IpAddr, Option<u32>)>) -> (bool, Option<AnnounceEntry>)
     {
-        if !self.torrents_sharding.contains_peer(info_hash, peer_id) {
-            return (false, None);
-        }
-        let shard = self.torrents_sharding.shard_for(info_hash);
-        let mut lock = shard.write();
-        match lock.entry(info_hash) {
-            Entry::Vacant(_) => (false, None),
-            Entry::Occupied(mut o) => {
-                if cleanup {
-                    info!("[PEERS] Removing from torrent {info_hash} peer {peer_id}");
-                }
-                let entry = o.get_mut();
-                if let Some((ip, key)) = requester
-                    && find_peer(entry, &peer_id).is_some_and(|stored| !stored.is_same_client(ip, key)) {
-                    return (false, None);
-                }
-                let seeds_removed = i64::from(entry.seeds.swap_remove(&peer_id).is_some())
-                    + i64::from(entry.seeds_ipv6.swap_remove(&peer_id).is_some());
-                let peers_removed = i64::from(entry.peers.swap_remove(&peer_id).is_some())
-                    + i64::from(entry.peers_ipv6.swap_remove(&peer_id).is_some());
-                let was_rtc_seed = entry.rtc_seeds.swap_remove(&peer_id).is_some();
-                let was_rtc_peer = entry.rtc_peers.swap_remove(&peer_id).is_some();
-                if seeds_removed > 0 {
-                    self.update_stats(StatsEvent::Seeds, -seeds_removed);
-                }
-                if peers_removed > 0 {
-                    self.update_stats(StatsEvent::Peers, -peers_removed);
-                }
-                if was_rtc_seed {
-                    self.update_stats(StatsEvent::Seeds, -1);
-                }
-                if was_rtc_peer {
-                    self.update_stats(StatsEvent::Peers, -1);
-                }
-                if !persistent && entry.seeds.is_empty() && entry.seeds_ipv6.is_empty() && entry.peers.is_empty() && entry.peers_ipv6.is_empty() && entry.rtc_seeds.is_empty() && entry.rtc_peers.is_empty() {
-                    o.remove();
-                    self.update_stats(StatsEvent::Torrents, -1);
-                    (true, None)
-                } else {
-                    (true, Some(AnnounceEntry::from_entry(entry, SnapshotMaps::Both)))
-                }
+        let shard_lock = self.torrents_sharding.shard_for(info_hash);
+        {
+            let shard = shard_lock.read();
+            let Some(entry_lock) = shard.get(&info_hash) else {
+                return (false, None);
+            };
+            let mut entry = entry_lock.write();
+            if let Some((ip, key)) = requester
+                && find_peer(&entry, &peer_id).is_some_and(|stored| !stored.is_same_client(ip, key)) {
+                return (false, None);
+            }
+            let (seeds_removed, peers_removed) = entry.remove_peer(&peer_id);
+            if seeds_removed + peers_removed == 0 {
+                return (false, None);
+            }
+            if cleanup {
+                info!("[PEERS] Removing from torrent {info_hash} peer {peer_id}");
+            }
+            // A `stopped` is not followed by a re-announce, so this cannot churn the maps.
+            entry.shrink_extra();
+            self.update_stats(StatsEvent::Seeds, -seeds_removed);
+            self.update_stats(StatsEvent::Peers, -peers_removed);
+            if persistent || !entry.is_empty() {
+                return (true, Some(self.announce_snapshot(info_hash, &entry, SnapshotMaps::Both)));
             }
         }
+        // The swarm emptied. Removing it takes the shard's write lock, so the torrent's lock was
+        // let go first; an announce may have refilled it in between, which keeps it.
+        let mut shard = shard_lock.write();
+        let Entry::Occupied(mut o) = shard.entry(info_hash) else {
+            // Removed meanwhile by the cleanup, which queued the removal itself.
+            return (true, None);
+        };
+        if !o.get_mut().get_mut().is_empty() {
+            return (true, Some(self.announce_snapshot(info_hash, o.get_mut().get_mut(), SnapshotMaps::Both)));
+        }
+        o.remove();
+        self.update_stats(StatsEvent::Torrents, -1);
+        if self.queues_torrent_updates() {
+            // The swarm is gone: without this its last counts stayed in the cache until the TTL ran out.
+            self.add_torrent_update(info_hash, TorrentCounts::default(), UpdatesAction::Remove);
+        }
+        (true, None)
     }
 }
 
 /// The stored entry for `peer_id`, in whichever of the six maps holds it.
 fn find_peer<'a>(entry: &'a TorrentEntry, peer_id: &PeerId) -> Option<&'a TorrentPeer> {
-    [&entry.seeds, &entry.seeds_ipv6, &entry.peers, &entry.peers_ipv6, &entry.rtc_seeds, &entry.rtc_peers]
-        .into_iter()
-        .find_map(|map| map.get(peer_id))
+    entry.maps().into_iter().find_map(|(map, ..)| map.get(peer_id))
 }

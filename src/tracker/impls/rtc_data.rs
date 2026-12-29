@@ -6,7 +6,6 @@ impl RtcData {
     pub fn new(sdp_offer: Option<&str>) -> Self {
         RtcData {
             sdp_offer: sdp_offer.map(CompressedBytes::compress),
-            sdp_answer: None,
             pending_answers: Vec::new(),
         }
     }

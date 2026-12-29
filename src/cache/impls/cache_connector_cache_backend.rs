@@ -1,6 +1,7 @@
 use crate::cache::enums::cache_error::CacheError;
 use crate::cache::structs::cache_connector::CacheConnector;
-use crate::cache::structs::torrent_peer_counts::TorrentPeerCounts;
+use crate::tracker::structs::torrent_counts::TorrentCounts;
+use crate::cache::structs::user_stat_counts::UserStatCounts;
 use crate::tracker::structs::info_hash::InfoHash;
 
 /// Forwards each call to the connected engine.
@@ -24,9 +25,17 @@ impl CacheConnector {
 
     pub async fn set_torrent_peers_batch(
         &self,
-        data: &[(InfoHash, TorrentPeerCounts)],
+        data: &[(InfoHash, TorrentCounts)],
         ttl: Option<u64>,
     ) -> Result<(), CacheError> {
         dispatch!(self, set_torrent_peers_batch, data, ttl)
+    }
+
+    pub async fn delete_users(&self, ids: &[String]) -> Result<(), CacheError> {
+        dispatch!(self, delete_users, ids)
+    }
+
+    pub async fn set_users_batch(&self, data: &[(String, UserStatCounts)]) -> Result<(), CacheError> {
+        dispatch!(self, set_users_batch, data)
     }
 }

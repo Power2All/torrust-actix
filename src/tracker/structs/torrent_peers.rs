@@ -1,7 +1,6 @@
 use crate::tracker::types::peer_map::PeerMap;
-use serde::Serialize;
 
-#[derive(Serialize, Debug)]
+#[derive(Debug)]
 pub struct TorrentPeers {
     pub seeds_ipv4: PeerMap,
     pub seeds_ipv6: PeerMap,

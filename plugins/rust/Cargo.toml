@@ -1,0 +1,18 @@
+[package]
+name = "spp-proxy"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.85"
+description = "UDP proxy that adds the Cloudflare Simple Proxy Protocol header, for torrust-actix"
+license = "MIT"
+publish = false
+
+# A project of its own, not a member of the tracker's workspace.
+[workspace]
+
+[dependencies]
+socket2 = "0.6"
+
+[profile.release]
+lto = true
+codegen-units = 1

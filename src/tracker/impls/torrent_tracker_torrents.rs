@@ -2,14 +2,13 @@ use crate::stats::enums::stats_event::StatsEvent;
 use crate::tracker::structs::info_hash::InfoHash;
 use crate::tracker::structs::torrent_entry::TorrentEntry;
 use crate::tracker::structs::torrent_tracker::TorrentTracker;
-use crate::tracker::structs::torrent_update_data::TorrentUpdateData;
+use crate::tracker::structs::torrent_counts::TorrentCounts;
 use log::{
     error,
     info
 };
-use crate::tracker::types::peer_map::PeerMap;
+use parking_lot::RwLock;
 use std::collections::hash_map::Entry;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -52,19 +51,19 @@ impl TorrentTracker {
             Entry::Vacant(v) => {
                 self.update_stats(StatsEvent::Torrents, 1);
                 self.update_stats(StatsEvent::Completed, torrent_entry.completed as i64);
-                self.update_stats(StatsEvent::Seeds, (torrent_entry.seeds.len() + torrent_entry.seeds_ipv6.len()) as i64);
-                self.update_stats(StatsEvent::Peers, (torrent_entry.peers.len() + torrent_entry.peers_ipv6.len()) as i64);
+                self.update_stats(StatsEvent::Seeds, (torrent_entry.seeds.len() + torrent_entry.seeds_ipv6().len()) as i64);
+                self.update_stats(StatsEvent::Peers, (torrent_entry.peers.len() + torrent_entry.peers_ipv6().len()) as i64);
                 let entry_clone = torrent_entry.clone();
-                v.insert(torrent_entry);
+                v.insert(RwLock::new(torrent_entry));
                 (entry_clone, true)
             }
             Entry::Occupied(mut o) => {
-                let current = o.get_mut();
+                let current = o.get_mut().get_mut();
                 let completed_delta = torrent_entry.completed as i64 - current.completed as i64;
-                let seeds_delta = (torrent_entry.seeds.len() + torrent_entry.seeds_ipv6.len()) as i64
-                    - (current.seeds.len() + current.seeds_ipv6.len()) as i64;
-                let peers_delta = (torrent_entry.peers.len() + torrent_entry.peers_ipv6.len()) as i64
-                    - (current.peers.len() + current.peers_ipv6.len()) as i64;
+                let seeds_delta = (torrent_entry.seeds.len() + torrent_entry.seeds_ipv6().len()) as i64
+                    - (current.seeds.len() + current.seeds_ipv6().len()) as i64;
+                let peers_delta = (torrent_entry.peers.len() + torrent_entry.peers_ipv6().len()) as i64
+                    - (current.peers.len() + current.peers_ipv6().len()) as i64;
                 if completed_delta != 0 {
                     self.update_stats(StatsEvent::Completed, completed_delta);
                 }
@@ -76,11 +75,8 @@ impl TorrentTracker {
                 }
                 current.completed = torrent_entry.completed;
                 current.seeds = torrent_entry.seeds;
-                current.seeds_ipv6 = torrent_entry.seeds_ipv6;
                 current.peers = torrent_entry.peers;
-                current.peers_ipv6 = torrent_entry.peers_ipv6;
-                current.rtc_seeds = torrent_entry.rtc_seeds;
-                current.rtc_peers = torrent_entry.rtc_peers;
+                current.extra = torrent_entry.extra;
                 current.updated = torrent_entry.updated;
                 (current.clone(), false)
             }
@@ -99,7 +95,7 @@ impl TorrentTracker {
     /// newly inserted. Deliberately *not* the entry itself: the only caller wants the counts, and
     /// cloning a hot torrent's peer maps under the shard write lock would stall every announce
     /// sharing that shard.
-    pub fn set_torrent_completed(&self, info_hash: InfoHash, completed: u64) -> (TorrentUpdateData, bool)
+    pub fn set_torrent_completed(&self, info_hash: InfoHash, completed: u64) -> (TorrentCounts, bool)
     {
         let shard = self.torrents_sharding.shard_for(info_hash);
         let mut lock = shard.write();
@@ -108,20 +104,11 @@ impl TorrentTracker {
                 self.update_stats(StatsEvent::Torrents, 1);
                 // `completed` is client-supplied, so a plain `as i64` would wrap negative.
                 self.update_stats(StatsEvent::Completed, i64::try_from(completed).unwrap_or(i64::MAX));
-                v.insert(TorrentEntry {
-                    seeds: PeerMap::default(),
-                    seeds_ipv6: PeerMap::default(),
-                    peers: PeerMap::default(),
-                    peers_ipv6: PeerMap::default(),
-                    rtc_seeds: PeerMap::default(),
-                    rtc_peers: PeerMap::default(),
-                    completed,
-                    updated: Instant::now(),
-                });
-                (TorrentUpdateData { completed, ..TorrentUpdateData::default() }, true)
+                v.insert(RwLock::new(TorrentEntry { completed, ..TorrentEntry::new() }));
+                (TorrentCounts { completed, ..TorrentCounts::default() }, true)
             }
             Entry::Occupied(mut o) => {
-                let current = o.get_mut();
+                let current = o.get_mut().get_mut();
                 // Difference first in `u64`, then clamped and signed. Converting each side
                 // separately collapses to a delta of 0 whenever both exceed `i64::MAX`, because
                 // both saturate to the same number however far apart they actually are.
@@ -135,20 +122,9 @@ impl TorrentTracker {
                 }
                 current.completed = completed;
                 current.updated = Instant::now();
-                (TorrentUpdateData::from(&*current), false)
+                (TorrentCounts::from(&*current), false)
             }
         }
-    }
-
-    /// Inserts or replaces multiple torrent entries; see [`TorrentTracker::add_torrent`].
-    pub fn add_torrents(&self, hashes: BTreeMap<InfoHash, TorrentEntry>) -> BTreeMap<InfoHash, (TorrentEntry, bool)>
-    {
-        hashes.into_iter()
-            .map(|(info_hash, torrent_entry)| {
-                let result = self.add_torrent(info_hash, torrent_entry);
-                (info_hash, result)
-            })
-            .collect()
     }
 
     /// Returns a full clone of the torrent entry, including all peer maps.
@@ -157,20 +133,16 @@ impl TorrentTracker {
     #[inline]
     pub fn get_torrent(&self, info_hash: InfoHash) -> Option<TorrentEntry>
     {
-        let shard = self.torrents_sharding.shard_for(info_hash);
-        let lock = shard.read_recursive();
-        lock.get(&info_hash).cloned()
+        self.torrents_sharding.shard_for(info_hash).read().get(&info_hash).map(|entry| entry.read().clone())
     }
 
     /// Returns only the seed/peer/completed counters of a torrent, without cloning its peer maps.
     ///
     /// This is the cheap lookup used by scrape handling.
     #[inline]
-    pub fn get_torrent_counts(&self, info_hash: InfoHash) -> Option<crate::tracker::structs::torrent_counts::TorrentCounts>
+    pub fn get_torrent_counts(&self, info_hash: InfoHash) -> Option<TorrentCounts>
     {
-        let shard = self.torrents_sharding.shard_for(info_hash);
-        let lock = shard.read_recursive();
-        lock.get(&info_hash).map(crate::tracker::structs::torrent_counts::TorrentCounts::from_entry)
+        self.torrents_sharding.shard_for(info_hash).read().get(&info_hash).map(|entry| TorrentCounts::from(&*entry.read()))
     }
 
     /// Removes a torrent and subtracts its seeds/peers from the global statistics.
@@ -178,15 +150,12 @@ impl TorrentTracker {
     /// Returns the removed entry if it existed.
     pub fn remove_torrent(&self, info_hash: InfoHash) -> Option<TorrentEntry>
     {
-        if !self.torrents_sharding.contains_torrent(info_hash) {
-            return None;
-        }
         let shard = self.torrents_sharding.shard_for(info_hash);
         let mut lock = shard.write();
-        if let Some(data) = lock.remove(&info_hash) {
+        if let Some(data) = lock.remove(&info_hash).map(RwLock::into_inner) {
             self.update_stats(StatsEvent::Torrents, -1);
-            self.update_stats(StatsEvent::Seeds, -((data.seeds.len() + data.seeds_ipv6.len()) as i64));
-            self.update_stats(StatsEvent::Peers, -((data.peers.len() + data.peers_ipv6.len()) as i64));
+            self.update_stats(StatsEvent::Seeds, -((data.seeds.len() + data.seeds_ipv6().len()) as i64));
+            self.update_stats(StatsEvent::Peers, -((data.peers.len() + data.peers_ipv6().len()) as i64));
             Some(data)
         } else {
             None

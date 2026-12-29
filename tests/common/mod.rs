@@ -81,7 +81,7 @@ pub fn random_peer_id() -> torrust_actix::tracker::structs::peer_id::PeerId {
 }
 
 pub fn create_test_peer(
-    peer_id: torrust_actix::tracker::structs::peer_id::PeerId,
+    _peer_id: torrust_actix::tracker::structs::peer_id::PeerId,
     ip: std::net::IpAddr,
     port: u16
 ) -> torrust_actix::tracker::structs::torrent_peer::TorrentPeer {
@@ -89,20 +89,18 @@ pub fn create_test_peer(
     use torrust_actix::tracker::structs::torrent_peer::TorrentPeer;
 
     TorrentPeer {
-        peer_id,
         peer_addr: std::net::SocketAddr::new(ip, port),
-        updated: std::time::Instant::now(),
+        updated: torrust_actix::tracker::structs::peer_timestamp::PeerTimestamp::now(),
         uploaded: NumberOfBytes(0),
         downloaded: NumberOfBytes(0),
         left: NumberOfBytes(1000),
-        event: torrust_actix::tracker::enums::announce_event::AnnounceEvent::Started,
         key: None,
         rtc_data: None,
     }
 }
 
 pub fn create_rtc_peer(
-    peer_id: torrust_actix::tracker::structs::peer_id::PeerId,
+    _peer_id: torrust_actix::tracker::structs::peer_id::PeerId,
     ip: std::net::IpAddr,
     port: u16,
     sdp_offer: Option<String>,
@@ -113,17 +111,14 @@ pub fn create_rtc_peer(
     use torrust_actix::tracker::structs::rtc_data::RtcData;
     use torrust_actix::tracker::structs::torrent_peer::TorrentPeer;
     TorrentPeer {
-        peer_id,
         peer_addr: std::net::SocketAddr::new(ip, port),
-        updated: std::time::Instant::now(),
+        updated: torrust_actix::tracker::structs::peer_timestamp::PeerTimestamp::now(),
         uploaded: NumberOfBytes(0),
         downloaded: NumberOfBytes(0),
         left: NumberOfBytes(left),
-        event: torrust_actix::tracker::enums::announce_event::AnnounceEvent::Started,
         key: None,
         rtc_data: Some(Box::new(RtcData {
             sdp_offer: sdp_offer.as_deref().map(CompressedBytes::compress),
-            sdp_answer: None,
             pending_answers: Vec::new(),
         })),
     }
@@ -154,7 +149,7 @@ pub fn create_aged_peer(
     age: std::time::Duration,
 ) -> torrust_actix::tracker::structs::torrent_peer::TorrentPeer {
     let mut peer = create_test_peer(peer_id, ip, port);
-    peer.updated = saturating_instant_sub(std::time::Instant::now(), age);
+    peer.updated = saturating_instant_sub(std::time::Instant::now(), age).into();
     peer
 }
 
@@ -168,7 +163,7 @@ pub fn create_aged_seed(
     use torrust_actix::common::structs::number_of_bytes::NumberOfBytes;
     let mut peer = create_test_peer(peer_id, ip, port);
     peer.left = NumberOfBytes(0);
-    peer.updated = saturating_instant_sub(std::time::Instant::now(), age);
+    peer.updated = saturating_instant_sub(std::time::Instant::now(), age).into();
     peer
 }
 

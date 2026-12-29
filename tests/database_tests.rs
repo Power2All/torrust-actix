@@ -7,7 +7,10 @@ use torrust_actix::config::structs::configuration::Configuration;
 use torrust_actix::database::enums::database_drivers::DatabaseDrivers;
 use torrust_actix::tracker::enums::updates_action::UpdatesAction;
 use torrust_actix::tracker::structs::torrent_tracker::TorrentTracker;
-use torrust_actix::tracker::structs::user_entry_item::UserEntryItem;
+use torrust_actix::tracker::structs::user_entry_item::{
+    MAX_USER_TOTAL,
+    UserEntryItem
+};
 use torrust_actix::tracker::structs::user_id::UserId;
 
 async fn create_sqlite_test_config() -> Arc<Configuration> {
@@ -56,7 +59,7 @@ async fn test_save_and_load_whitelist() {
 async fn test_load_lists_reads_a_read_only_whitelist() {
     // v4.2.24 loaded a list only when its table was persistent, so the usual read-only whitelist (the
     // torrents table, `persistent = false`) came up empty and every announce was refused.
-    use torrust_actix::tracker::structs::torrent_update_data::TorrentUpdateData;
+    use torrust_actix::tracker::structs::torrent_counts::TorrentCounts;
     // (whitelist_enabled, whitelist table persistent, expected to load)
     for (enabled, table_persistent, loads) in [(true, Some(false), true), (false, Some(true), true), (false, Some(false), false)] {
         let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
@@ -71,9 +74,9 @@ async fn test_load_lists_reads_a_read_only_whitelist() {
         config.database_structure.whitelist.persistent = table_persistent;
         let tracker: Arc<TorrentTracker> = Arc::new(TorrentTracker::new(Arc::new(config), true).await);
         let info_hash = common::random_info_hash();
-        tracker.sqlx.save_torrents(tracker.clone(), &BTreeMap::from([(info_hash, (TorrentUpdateData::default(), UpdatesAction::Add))])).await.unwrap();
+        tracker.sqlx.save_torrents(tracker.clone(), &BTreeMap::from([(info_hash, (TorrentCounts::default(), UpdatesAction::Add))])).await.unwrap();
         TorrentTracker::load_lists(&tracker).await;
-        assert_eq!(tracker.check_whitelist(info_hash), loads, "whitelist_enabled = {enabled}, persistent = {table_persistent:?}");
+        assert_eq!(tracker.whitelist.check(info_hash), loads, "whitelist_enabled = {enabled}, persistent = {table_persistent:?}");
     }
 }
 
@@ -122,7 +125,7 @@ async fn test_database_update_action_add() {
     let whitelists = vec![(info_hash, UpdatesAction::Add)];
     let _: u64 = tracker.sqlx.save_whitelist(tracker.clone(), whitelists).await.unwrap();
     let _: u64 = tracker.sqlx.load_whitelist(tracker.clone()).await.unwrap();
-    let is_whitelisted = tracker.check_whitelist(info_hash);
+    let is_whitelisted = tracker.whitelist.check(info_hash);
     assert!(is_whitelisted, "InfoHash should be in whitelist after Add action");
 }
 
@@ -142,9 +145,9 @@ async fn test_database_update_action_remove() {
     let _: u64 = tracker.sqlx.save_whitelist(tracker.clone(), vec![(info_hash, UpdatesAction::Remove)]).await.unwrap();
     // load_whitelist only adds rows it sees; clear the in-memory state first
     // so the post-remove load reflects only what's actually in the database.
-    tracker.clear_whitelist();
+    tracker.whitelist.clear();
     let _: u64 = tracker.sqlx.load_whitelist(tracker.clone()).await.unwrap();
-    let is_whitelisted = tracker.check_whitelist(info_hash);
+    let is_whitelisted = tracker.whitelist.check(info_hash);
     assert!(!is_whitelisted, "InfoHash should not be in whitelist after Remove action");
 }
 
@@ -215,4 +218,36 @@ async fn test_load_numeric_id_user_past_u32() {
     let loaded = tracker.get_user(user_hash).expect("user should load under the API's hash_id(\"7\") key");
     assert_eq!(loaded.user_id, Some(7));
     assert_eq!(loaded.uploaded, 5 << 30);
+}
+
+#[tokio::test]
+async fn test_load_user_total_stored_as_a_float() {
+    // An older version stored a total above i64::MAX, which SQLite keeps as a float. Reading it
+    // as an integer panicked, and with panic = "abort" the tracker could not start again.
+    let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+    let mut config: Configuration = Configuration::init();
+    config.database.engine = DatabaseDrivers::sqlite3;
+    config.database.persistent = true;
+    config.database.path = temp_dir.path().join("users.db").to_str().expect("Invalid temp path").to_string();
+    config.database.insert_vacant = true;
+    config.database_structure.users.id_uuid = false;
+    let tracker: Arc<TorrentTracker> = Arc::new(TorrentTracker::new(Arc::new(config), true).await);
+    let user_hash = UserId(hash_id("8"));
+    let user = UserEntryItem {
+        key: UserId([2; 20]),
+        user_id: Some(8),
+        user_uuid: None,
+        uploaded: u64::MAX,
+        downloaded: MAX_USER_TOTAL,
+        completed: 0,
+        updated: 1_700_000_000,
+        active: 1,
+        torrents_active: BTreeMap::new(),
+    };
+    tracker.sqlx.save_users(tracker.clone(), BTreeMap::from([(user_hash, (user, UpdatesAction::Add))])).await.unwrap();
+    tracker.clear_users();
+    assert_eq!(tracker.sqlx.load_users(tracker.clone()).await.unwrap(), 1);
+    let loaded = tracker.get_user(user_hash).expect("user should load");
+    assert_eq!(loaded.uploaded, MAX_USER_TOTAL);
+    assert_eq!(loaded.downloaded, MAX_USER_TOTAL);
 }

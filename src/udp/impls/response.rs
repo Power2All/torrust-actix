@@ -60,14 +60,9 @@ impl Response {
                 bytes.write_all(&r.announce_interval.0.to_be_bytes())?;
                 bytes.write_all(&r.leechers.0.to_be_bytes())?;
                 bytes.write_all(&r.seeders.0.to_be_bytes())?;
-                let peer_count = r.peers.len();
-                if peer_count > 0 {
-                    let mut peer_buffer = Vec::with_capacity(peer_count * 6);
-                    for peer in &r.peers {
-                        peer_buffer.extend_from_slice(&peer.ip_address.octets());
-                        peer_buffer.extend_from_slice(&peer.port.0.to_be_bytes());
-                    }
-                    bytes.write_all(&peer_buffer)?;
+                for peer in &r.peers {
+                    bytes.write_all(&peer.ip_address.octets())?;
+                    bytes.write_all(&peer.port.0.to_be_bytes())?;
                 }
             }
             Response::AnnounceIpv6(r) => {
@@ -76,28 +71,18 @@ impl Response {
                 bytes.write_all(&r.announce_interval.0.to_be_bytes())?;
                 bytes.write_all(&r.leechers.0.to_be_bytes())?;
                 bytes.write_all(&r.seeders.0.to_be_bytes())?;
-                let peer_count = r.peers.len();
-                if peer_count > 0 {
-                    let mut peer_buffer = Vec::with_capacity(peer_count * 18);
-                    for peer in &r.peers {
-                        peer_buffer.extend_from_slice(&peer.ip_address.octets());
-                        peer_buffer.extend_from_slice(&peer.port.0.to_be_bytes());
-                    }
-                    bytes.write_all(&peer_buffer)?;
+                for peer in &r.peers {
+                    bytes.write_all(&peer.ip_address.octets())?;
+                    bytes.write_all(&peer.port.0.to_be_bytes())?;
                 }
             }
             Response::Scrape(r) => {
                 bytes.write_all(&2i32.to_be_bytes())?;
                 bytes.write_all(&r.transaction_id.0.to_be_bytes())?;
-                let stats_count = r.torrent_stats.len();
-                if stats_count > 0 {
-                    let mut stats_buffer = Vec::with_capacity(stats_count * 12);
-                    for torrent_stat in &r.torrent_stats {
-                        stats_buffer.extend_from_slice(&torrent_stat.seeders.0.to_be_bytes());
-                        stats_buffer.extend_from_slice(&torrent_stat.completed.0.to_be_bytes());
-                        stats_buffer.extend_from_slice(&torrent_stat.leechers.0.to_be_bytes());
-                    }
-                    bytes.write_all(&stats_buffer)?;
+                for torrent_stat in &r.torrent_stats {
+                    bytes.write_all(&torrent_stat.seeders.0.to_be_bytes())?;
+                    bytes.write_all(&torrent_stat.completed.0.to_be_bytes())?;
+                    bytes.write_all(&torrent_stat.leechers.0.to_be_bytes())?;
                 }
             }
             Response::Error(r) => {

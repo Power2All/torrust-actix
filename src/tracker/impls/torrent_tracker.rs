@@ -3,22 +3,16 @@ use crate::config::structs::configuration::Configuration;
 use crate::database::structs::database_connector::DatabaseConnector;
 use crate::ssl::structs::certificate_store::CertificateStore;
 use crate::stats::structs::stats_atomics::StatsAtomics;
+use crate::stats::enums::stats_event::StatsEvent;
+use crate::tracker::structs::info_hash_list::InfoHashList;
 use crate::tracker::structs::torrent_tracker::TorrentTracker;
-use crate::tracker::types::ahash_map::AHashMap;
 use log::{
     info,
     warn
 };
 use parking_lot::RwLock;
-use std::collections::{
-    BTreeMap,
-    HashMap,
-    HashSet
-};
-use std::sync::atomic::{
-    AtomicBool,
-    AtomicI64
-};
+use std::collections::HashMap;
+use std::sync::atomic::AtomicI64;
 use std::sync::Arc;
 
 impl TorrentTracker {
@@ -27,7 +21,6 @@ impl TorrentTracker {
     /// and statistics.
     pub async fn new(config: Arc<Configuration>, create_database: bool) -> TorrentTracker
     {
-        let tracker_config = &config.tracker_config;
         let cache = if let Some(ref cache_config) = config.cache {
             if cache_config.enabled {
                 match CacheConnector::new(cache_config).await {
@@ -50,28 +43,24 @@ impl TorrentTracker {
         } else {
             None
         };
+        let stats = Arc::new(StatsAtomics {
+            started: AtomicI64::new(crate::common::common::current_time().cast_signed()),
+            ..Default::default()
+        });
         TorrentTracker {
             config: config.clone(),
             cache,
             certificate_store: Arc::new(CertificateStore::new()),
             torrents_sharding: Arc::new(Default::default()),
             torrents_updates: Arc::new(Default::default()),
-            torrents_whitelist: Arc::new(RwLock::new(HashSet::new())),
-            torrents_whitelist_updates: Arc::new(RwLock::new(HashMap::new())),
-            torrents_blacklist: Arc::new(RwLock::new(HashSet::new())),
-            torrents_blacklist_updates: Arc::new(RwLock::new(HashMap::new())),
-            keys: Arc::new(RwLock::new(BTreeMap::new())),
+            whitelist: InfoHashList::new("whitelist", Arc::clone(&stats), StatsEvent::Whitelist, StatsEvent::WhitelistUpdates),
+            blacklist: InfoHashList::new("blacklist", Arc::clone(&stats), StatsEvent::Blacklist, StatsEvent::BlacklistUpdates),
+            keys: Default::default(),
             keys_updates: Arc::new(RwLock::new(HashMap::new())),
-            stats: Arc::new(StatsAtomics {
-                started: AtomicI64::new(crate::common::common::current_time().cast_signed()),
-                whitelist_enabled: AtomicBool::new(tracker_config.whitelist_enabled),
-                blacklist_enabled: AtomicBool::new(tracker_config.blacklist_enabled),
-                keys_enabled: AtomicBool::new(tracker_config.keys_enabled),
-                ..Default::default()
-            }),
-            users: Arc::new(RwLock::new(BTreeMap::new())),
-            users_key_index: Arc::new(RwLock::new(AHashMap::default())),
-            users_updates: Arc::new(RwLock::new(HashMap::new())),
+            stats,
+            users: Default::default(),
+            users_key_index: Default::default(),
+            users_updates: Default::default(),
             sqlx: DatabaseConnector::new(config.clone(), create_database).await,
         }
     }

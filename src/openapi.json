@@ -3,7 +3,7 @@
   "info": {
     "title": "Torrust-Actix API Debugger",
     "description": "This swagger debugger page, is used for documentation and testing of the Torrust-Actix API service. Use this page to test and see how the API responses on requests, which can be used for your website or application.",
-    "version": "v4.2.25"
+    "version": "v4.2.26"
   },
   "servers": [
     {
@@ -113,16 +113,6 @@
                       "example": 1234567890
                     },
                     "timestamp_run_save": {
-                      "type": "integer",
-                      "format": "int64",
-                      "example": 1234567890
-                    },
-                    "timestamp_run_timeout": {
-                      "type": "integer",
-                      "format": "int64",
-                      "example": 1234567890
-                    },
-                    "timestamp_run_console": {
                       "type": "integer",
                       "format": "int64",
                       "example": 1234567890
@@ -322,6 +312,12 @@
                     "udp_queue_len": {
                       "type": "integer",
                       "format": "int64",
+                      "example": 0
+                    },
+                    "udp_queue_dropped": {
+                      "type": "integer",
+                      "format": "int64",
+                      "description": "UDP packets dropped because the processing queue (parse_queue_size) was full",
                       "example": 0
                     },
                     "ws_connections_active": {
@@ -4018,6 +4014,23 @@
           }
         },
         "responses": {
+          "400": {
+            "description": "The body is not valid JSON, or could not be read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": ["bad json body", "chunk error", "chunk size exceeded"],
+                      "example": "bad json body"
+                    }
+                  }
+                }
+              }
+            }
+          },
           "200": {
             "description": "Certificate reload completed (may be partial or full success)",
             "content": {

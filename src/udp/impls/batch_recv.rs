@@ -1,10 +1,5 @@
 use crate::udp::udp::MAX_PACKET_SIZE;
-use std::net::{
-    IpAddr,
-    Ipv4Addr,
-    Ipv6Addr,
-    SocketAddr
-};
+use std::net::SocketAddr;
 use std::os::unix::io::RawFd;
 
 pub const BATCH: usize = 64;
@@ -81,21 +76,16 @@ impl RecvBatch {
     }
 }
 
-/// Converts a raw `sockaddr_storage` filled by the kernel into a Rust [`SocketAddr`].
+/// Converts a raw `sockaddr_storage` filled by the kernel into a Rust [`SocketAddr`] (`None` for
+/// a family other than IPv4/IPv6).
 pub(crate) fn sockaddr_to_socketaddr(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
-    match storage.ss_family as libc::c_int {
-        libc::AF_INET => {
-            let addr = unsafe { &*(storage as *const libc::sockaddr_storage as *const libc::sockaddr_in) };
-            let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
-            let port = u16::from_be(addr.sin_port);
-            Some(SocketAddr::new(IpAddr::V4(ip), port))
-        }
-        libc::AF_INET6 => {
-            let addr = unsafe { &*(storage as *const libc::sockaddr_storage as *const libc::sockaddr_in6) };
-            let ip = Ipv6Addr::from(addr.sin6_addr.s6_addr);
-            let port = u16::from_be(addr.sin6_port);
-            Some(SocketAddr::new(IpAddr::V6(ip), port))
-        }
-        _ => None,
-    }
+    let mut copy = socket2::SockAddrStorage::zeroed();
+    // SAFETY: `SockAddrStorage` is a transparent wrapper over this platform's `sockaddr_storage`,
+    // and the kernel set the family the address is read by.
+    let addr = unsafe {
+        *copy.view_as::<libc::sockaddr_storage>() = *storage;
+        socket2::SockAddr::new(copy, std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t)
+    };
+    // IP and port only, without the IPv6 flow info and scope id, as before.
+    addr.as_socket().map(|addr| SocketAddr::new(addr.ip(), addr.port()))
 }

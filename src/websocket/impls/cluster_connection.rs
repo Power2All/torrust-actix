@@ -30,6 +30,10 @@ use log::{
 /// `cluster_max_connections` slots away from a real slave.
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Requests already received that are answered by one task. Handing each to a task of its own,
+/// on another thread, cost the master a thread wakeup per request.
+const MAX_BATCH: usize = 64;
+
 impl ClusterConnection {
     /// Creates a master-side connection actor for a newly accepted slave WebSocket.
     pub fn new(data: std::sync::Arc<crate::websocket::structs::websocket_service_data::WebSocketServiceData>) -> Self {
@@ -41,18 +45,25 @@ impl ClusterConnection {
     }
 
     /// Serves one slave's socket until it closes: the handshake first, then cluster requests,
-    /// each answered from its own task so a slow one does not hold up the rest.
+    /// answered on the request runtime in batches of those already received.
     pub async fn run(mut self, mut session: Session, mut messages: AggregatedMessageStream) {
+        use futures_util::FutureExt;
+
         debug!("[WEBSOCKET MASTER] New connection started");
         let handshake_deadline = tokio::time::sleep(HANDSHAKE_TIMEOUT);
         tokio::pin!(handshake_deadline);
+        // A message read while gathering a batch that is not a request; handled next.
+        let mut stashed = None;
         loop {
-            let message = tokio::select! {
-                message = messages.recv() => message,
-                () = &mut handshake_deadline, if self.slave_id.is_none() => {
-                    warn!("[WEBSOCKET MASTER] Dropping connection that never completed the handshake");
-                    break;
-                }
+            let message = match stashed.take() {
+                Some(message) => message,
+                None => tokio::select! {
+                    message = messages.recv() => message,
+                    () = &mut handshake_deadline, if self.slave_id.is_none() => {
+                        warn!("[WEBSOCKET MASTER] Dropping connection that never completed the handshake");
+                        break;
+                    }
+                },
             };
             match message {
                 Some(Ok(AggregatedMessage::Ping(bytes))) => {
@@ -66,7 +77,18 @@ impl ClusterConnection {
                             break;
                         }
                     } else {
-                        self.handle_cluster_request(&session, &data);
+                        let mut batch = vec![data];
+                        while batch.len() < MAX_BATCH {
+                            match messages.recv().now_or_never() {
+                                Some(Some(Ok(AggregatedMessage::Binary(data)))) => batch.push(data),
+                                Some(other) => {
+                                    stashed = Some(other);
+                                    break;
+                                }
+                                None => break,
+                            }
+                        }
+                        self.handle_cluster_requests(&session, batch);
                     }
                 }
                 Some(Ok(AggregatedMessage::Text(text))) => {
@@ -82,7 +104,8 @@ impl ClusterConnection {
                 }
                 Some(Ok(AggregatedMessage::Pong(_))) => {}
                 Some(Err(e)) => {
-                    error!("[WEBSOCKET MASTER] WebSocket error: {e}");
+                    // Typically a slave that went away without a close frame (a restart).
+                    warn!("[WEBSOCKET MASTER] Connection lost: {e}");
                     break;
                 }
                 None => break,
@@ -146,29 +169,34 @@ impl ClusterConnection {
         }
     }
 
-    fn handle_cluster_request(&self, session: &Session, data: &[u8]) {
-        let request: ClusterRequest = match decode(&self.encoding, data) {
-            Ok(req) => req,
-            Err(e) => {
-                error!("[WEBSOCKET MASTER] Failed to decode cluster request: {e}");
-                return;
-            }
-        };
-        self.data.tracker.update_stats(StatsEvent::WsRequestsReceived, 1);
+    /// Answers requests on the request runtime, decoding included, so the connection's own
+    /// thread only reads frames.
+    fn handle_cluster_requests(&self, session: &Session, batch: Vec<actix_web::web::Bytes>) {
         let tracker = self.data.tracker.clone();
         let encoding = self.encoding.clone();
         let mut session = session.clone();
-        let request_id = request.request_id;
-        actix_web::rt::spawn(async move {
-            let response = process_cluster_request(tracker.clone(), request).await;
-            match encode(&encoding, &response) {
-                Ok(encoded) => {
-                    if session.binary(encoded).await.is_ok() {
+        self.data.runtime.spawn(async move {
+            for data in batch {
+                let request: ClusterRequest = match decode(&encoding, &data) {
+                    Ok(req) => req,
+                    Err(e) => {
+                        error!("[WEBSOCKET MASTER] Failed to decode cluster request: {e}");
+                        continue;
+                    }
+                };
+                tracker.update_stats(StatsEvent::WsRequestsReceived, 1);
+                let request_id = request.request_id;
+                let response = process_cluster_request(tracker.clone(), request).await;
+                match encode(&encoding, &response) {
+                    Ok(encoded) => {
+                        if session.binary(encoded).await.is_err() {
+                            return;
+                        }
                         tracker.update_stats(StatsEvent::WsResponsesSent, 1);
                     }
-                }
-                Err(e) => {
-                    error!("[WEBSOCKET MASTER] Failed to encode response for request {request_id}: {e}");
+                    Err(e) => {
+                        error!("[WEBSOCKET MASTER] Failed to encode response for request {request_id}: {e}");
+                    }
                 }
             }
         });

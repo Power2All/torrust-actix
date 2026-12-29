@@ -43,12 +43,19 @@ pub fn read_be<const N: usize>(r: &mut impl Read) -> Result<[u8; N], Error> {
 /// its join handle. The service runs until the shutdown watch channel fires.
 pub async fn udp_service(config: &UdpTrackersConfig, data: Arc<TorrentTracker>, rx: tokio::sync::watch::Receiver<bool>, tokio_udp: Arc<Runtime>) -> JoinHandle<()>
 {
-    let udp_server = UdpServer::new(data, config).await.unwrap_or_else(|e| {
+    // A socket reports readiness through the I/O driver of the runtime that was current when it
+    // was made. Made under the main runtime, every wakeup of every UDP socket ran on a main
+    // runtime thread, which then had to wake a `udp` thread: a second thread hop per wakeup.
+    // `new` does not yield, so the guard never spans a suspension.
+    let udp_server = {
+        let _udp_runtime = tokio_udp.enter();
+        UdpServer::new(data, config).await
+    }.unwrap_or_else(|e| {
         error!("Could not listen to the UDP port: {e}");
         exit(1);
     });
     let spp_status = if config.simple_proxy_protocol { " with Simple Proxy Protocol enabled" } else { "" };
-    info!("[UDP] Starting a server listener on {} with {} UDP threads and {} worker threads{spp_status}", config.bind_address, config.udp_threads, config.worker_threads);
+    info!("[UDP] Starting a server listener on {}{spp_status}", config.bind_address);
     tokio_udp.spawn(async move {
         udp_server.start(rx).await;
     })

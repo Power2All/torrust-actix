@@ -6,10 +6,9 @@ use actix_web::{
     App
 };
 use std::sync::Arc;
-use torrust_actix::api::api_blacklists::api_service_blacklist_delete;
 use torrust_actix::api::api_keys::api_service_key_delete;
 use torrust_actix::api::api_torrents::api_service_torrent_delete;
-use torrust_actix::api::api_whitelists::api_service_whitelist_delete;
+use torrust_actix::api::api_lists::api_service_list_delete;
 use torrust_actix::api::structs::api_service_data::ApiServiceData;
 
 fn server_is_running(addr: &str) -> bool {
@@ -70,7 +69,7 @@ async fn test_api_whitelist_delete() {
     let tracker = common::create_test_tracker().await;
     let api_config = common::create_test_api_config();
     let info_hash = common::random_info_hash();
-    tracker.add_whitelist(info_hash);
+    tracker.whitelist.add(info_hash);
     let service_data = Arc::new(ApiServiceData {
         torrent_tracker: tracker.clone(),
         api_trackers_config: api_config,
@@ -78,7 +77,7 @@ async fn test_api_whitelist_delete() {
     let app = test::init_service(
         App::new()
             .app_data(web::Data::new(service_data))
-            .route("/api/whitelist/{info_hash}", web::delete().to(api_service_whitelist_delete)),
+            .route("/api/whitelist/{info_hash}", web::delete().to(api_service_list_delete::<true>)),
     )
         .await;
     let uri = format!("/api/whitelist/{}", info_hash);
@@ -96,7 +95,7 @@ async fn test_api_blacklist_delete() {
     let tracker = common::create_test_tracker().await;
     let api_config = common::create_test_api_config();
     let info_hash = common::random_info_hash();
-    tracker.add_blacklist(info_hash);
+    tracker.blacklist.add(info_hash);
     let service_data = Arc::new(ApiServiceData {
         torrent_tracker: tracker.clone(),
         api_trackers_config: api_config,
@@ -104,7 +103,7 @@ async fn test_api_blacklist_delete() {
     let app = test::init_service(
         App::new()
             .app_data(web::Data::new(service_data))
-            .route("/api/blacklist/{info_hash}", web::delete().to(api_service_blacklist_delete)),
+            .route("/api/blacklist/{info_hash}", web::delete().to(api_service_list_delete::<false>)),
     )
         .await;
     let uri = format!("/api/blacklist/{}", info_hash);
@@ -268,4 +267,57 @@ async fn test_parse_hex_id_status_strings() {
     assert_eq!(ok.0[0], 0xAA);
     assert_eq!(status(parse_hex_id::<InfoHash>("aabb", "info_hash").unwrap_err()).await, "bad info_hash");
     assert_eq!(status(parse_hex_id::<InfoHash>(&"zz".repeat(20), "key_hash").unwrap_err()).await, "invalid key_hash");
+}
+
+#[tokio::test]
+async fn test_api_prom_text_layout() {
+    let tracker = common::create_test_tracker().await;
+    let text = torrust_actix::api::api_stats::api_service_prom_text("torrust", &tracker.get_stats());
+    // 46 metrics in 6 groups, each group opened by a `# HELP` / `# TYPE` pair.
+    assert_eq!(text.lines().count(), 46 + 2 * 6);
+    assert_eq!(text.lines().filter(|line| line.starts_with("# HELP ")).count(), 6);
+    assert!(text.starts_with("# HELP torrust_gauge torrust gauge metrics\n# TYPE torrust_gauge gauge\ntorrust_gauge{metric=\"torrents\"} "));
+    assert!(text.contains("\ntorrust_counter{metric=\"udp4_bad_request\"} "));
+    assert!(text.contains("\ntorrust_gauge{metric=\"udp_queue_len\"} "));
+    assert!(text.contains("\ntorrust_counter{metric=\"udp_queue_dropped\"} "));
+    assert!(text.contains("# HELP torrust_counter torrust WebSocket counter metrics\n# TYPE torrust_counter counter\ntorrust_counter{metric=\"ws_connections_active\"} "));
+    assert!(text.ends_with("\n"));
+}
+
+#[actix_web::test]
+async fn test_certificate_reload_reads_the_body_after_the_token() {
+    use torrust_actix::api::api_certificate::api_service_certificate_reload;
+    let tracker = common::create_test_tracker().await;
+    let service_data = Arc::new(ApiServiceData {
+        torrent_tracker: tracker.clone(),
+        api_trackers_config: common::create_test_api_config(),
+    });
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(service_data))
+            .route("/api/certificate/reload", web::post().to(api_service_certificate_reload)),
+    ).await;
+    let call = |token: String, body: &'static str| {
+        let req = test::TestRequest::post()
+            .uri(&format!("/api/certificate/reload?token={token}"))
+            .peer_addr("127.0.0.1:0".parse().unwrap())
+            .insert_header(("content-type", "application/json"))
+            .set_payload(body)
+            .to_request();
+        test::call_service(&app, req)
+    };
+    let status = |body: actix_web::web::Bytes| serde_json::from_slice::<serde_json::Value>(&body).unwrap()["status"].as_str().unwrap().to_string();
+    let key = tracker.config.tracker_config.api_key.clone();
+
+    let resp = call("wrong".to_string(), r#"{"server_type": "http"}"#).await;
+    assert_eq!(status(test::read_body(resp).await), "invalid token");
+    // A malformed filter used to be dropped, reloading every certificate.
+    let resp = call(key.clone(), "{not json").await;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(status(test::read_body(resp).await), "bad json body");
+    for body in ["", r#"{"server_type": "http"}"#] {
+        let resp = call(key.clone(), body).await;
+        assert_eq!(resp.status(), 200, "body {body:?}");
+        assert_eq!(status(test::read_body(resp).await), "no_certificates");
+    }
 }

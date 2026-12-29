@@ -1,8 +1,4 @@
 use crate::common::structs::compression_state::CompressionState;
-use serde::{
-    Deserialize,
-    Serialize
-};
 use std::sync::{
     Arc,
     OnceLock
@@ -44,18 +40,5 @@ pub(crate) static COMPRESSION: OnceLock<CompressionState> = OnceLock::new();
 /// let sdp = cb.decompress();
 /// assert_eq!(sdp, "v=0\r\na=...");
 /// ```
-#[derive(PartialEq, Eq, Debug, Clone, Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Debug, Clone)]
 pub struct CompressedBytes(pub(crate) Arc<[u8]>);
-
-impl CompressedBytes {
-    /// Borrows the stored bytes, still in their compressed form.
-    ///
-    /// Use [`CompressedBytes::decompress`] for the original string. The field itself is crate
-    /// private: sharing an [`Arc`] makes the buffer cheap to clone, not immutable, and a public
-    /// tuple field would invite callers to build values that skip [`CompressedBytes::compress`]
-    /// and so disagree with the process-wide compression settings that `decompress` reads.
-    #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-}

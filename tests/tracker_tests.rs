@@ -29,8 +29,9 @@ async fn test_add_seed_to_torrent() {
     let mut seed = common::create_test_peer(peer_id, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 6881);
     seed.left = NumberOfBytes(0);
     let current = tracker.add_torrent_peer(info_hash, peer_id, seed, false).expect("max_torrents is unlimited in this fixture");
-    assert_eq!(current.seeds.len(), 1, "Should have 1 seed");
-    assert_eq!(current.peers.len(), 0, "Should have 0 peers");
+    assert_eq!(current.counts.seeds_ipv4, 1, "Should have 1 seed");
+    assert_eq!(current.counts.peers_ipv4, 0, "Should have 0 peers");
+    assert!(current.seeds.is_empty(), "a seed is sent no seeds, so none are copied for it");
 }
 
 #[tokio::test]
@@ -43,9 +44,9 @@ async fn test_peer_to_seed_transition() {
     let mut seed = common::create_test_peer(peer_id, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 6881);
     seed.left = NumberOfBytes(0);
     let current = tracker.add_torrent_peer(info_hash, peer_id, seed, true).expect("max_torrents is unlimited in this fixture");
-    assert_eq!(current.seeds.len(), 1, "Current should have 1 seed");
-    assert_eq!(current.peers.len(), 0, "Current should have 0 peers");
-    assert_eq!(current.completed, 1, "Completed count should increment");
+    assert_eq!(current.counts.seeds_ipv4, 1, "Current should have 1 seed");
+    assert_eq!(current.counts.peers_ipv4, 0, "Current should have 0 peers");
+    assert_eq!(current.counts.completed, 1, "Completed count should increment");
 }
 
 #[tokio::test]
@@ -151,8 +152,8 @@ async fn test_stats_tracking() {
 async fn test_whitelist_filtering() {
     let tracker: common::TestTracker = common::create_test_tracker().await;
     let info_hash = common::random_info_hash();
-    tracker.add_whitelist(info_hash);
-    let is_whitelisted = tracker.check_whitelist(info_hash);
+    tracker.whitelist.add(info_hash);
+    let is_whitelisted = tracker.whitelist.check(info_hash);
     assert!(is_whitelisted, "InfoHash should be whitelisted");
 }
 
@@ -160,8 +161,8 @@ async fn test_whitelist_filtering() {
 async fn test_blacklist_filtering() {
     let tracker: common::TestTracker = common::create_test_tracker().await;
     let info_hash = common::random_info_hash();
-    tracker.add_blacklist(info_hash);
-    let is_blacklisted = tracker.check_blacklist(info_hash);
+    tracker.blacklist.add(info_hash);
+    let is_blacklisted = tracker.blacklist.check(info_hash);
     assert!(is_blacklisted, "InfoHash should be blacklisted");
 }
 
@@ -257,7 +258,7 @@ async fn test_rtc_update_sdp_offer() {
     let updated = tracker.update_rtc_sdp_offer(info_hash, peer_id, &offer);
     assert!(updated, "update_rtc_sdp_offer should succeed when peer exists");
     let entry = tracker.get_torrent(info_hash).expect("Torrent should exist");
-    let stored_peer = entry.rtc_seeds.get(&peer_id).expect("Seeder should be in rtc_seeds");
+    let stored_peer = entry.rtc_seeds().get(&peer_id).expect("Seeder should be in rtc_seeds");
     assert_eq!(
         stored_peer.rtc_sdp_offer().as_deref(),
         Some(offer.as_str()),
@@ -493,8 +494,8 @@ async fn test_announce_entry_counts_exact_when_peer_map_capped() {
         snapshot = tracker.add_torrent_peer(info_hash, peer_id, peer, false);
     }
     let snapshot = snapshot.unwrap();
-    assert_eq!(snapshot.counts.peers_ipv4, total, "counts must reflect the full swarm, not the cap");
-    assert_eq!(snapshot.counts.total_peers(), total, "total_peers must be exact");
+    assert_eq!(snapshot.counts.peers_ipv4, total as u64, "counts must reflect the full swarm, not the cap");
+    assert_eq!(snapshot.counts.total_peers(), total as u64, "total_peers must be exact");
     assert!(snapshot.peers.len() <= SNAPSHOT_PEER_CAP, "returned peer map must be capped");
     assert!(snapshot.peers.len() >= 72, "bounded map must still cover a full response");
 }
@@ -635,15 +636,15 @@ async fn test_cleanup_survives_timeout_longer_than_uptime() {
 #[tokio::test]
 async fn test_torrent_updates_dedupe_per_info_hash() {
     use torrust_actix::tracker::enums::updates_action::UpdatesAction;
-    use torrust_actix::tracker::structs::torrent_update_data::TorrentUpdateData;
+    use torrust_actix::tracker::structs::torrent_counts::TorrentCounts;
 
     let tracker: common::TestTracker = common::create_test_tracker().await;
     let info_hash = common::random_info_hash();
 
     // Repeat updates for one torrent collapse, so queue size tracks distinct torrents.
-    assert!(tracker.add_torrent_update(info_hash, TorrentUpdateData { seeds_ipv4: 1, ..Default::default() }, UpdatesAction::Add));
+    assert!(tracker.add_torrent_update(info_hash, TorrentCounts { seeds_ipv4: 1, ..Default::default() }, UpdatesAction::Add));
     for seeds in 2..50u64 {
-        assert!(!tracker.add_torrent_update(info_hash, TorrentUpdateData { seeds_ipv4: seeds, ..Default::default() }, UpdatesAction::Add));
+        assert!(!tracker.add_torrent_update(info_hash, TorrentCounts { seeds_ipv4: seeds, ..Default::default() }, UpdatesAction::Add));
     }
     let pending = tracker.get_torrent_updates();
     assert_eq!(pending.len(), 1, "one torrent must occupy one queue slot");
@@ -651,7 +652,7 @@ async fn test_torrent_updates_dedupe_per_info_hash() {
     assert_eq!(tracker.get_stats().torrents_updates, 1, "statistic must match the queue length");
 
     let other = common::random_info_hash();
-    assert!(tracker.add_torrent_update(other, TorrentUpdateData::default(), UpdatesAction::Add));
+    assert!(tracker.add_torrent_update(other, TorrentCounts::default(), UpdatesAction::Add));
     assert_eq!(tracker.get_torrent_updates().len(), 2, "distinct torrents get distinct slots");
     assert_eq!(tracker.get_stats().torrents_updates, 2);
 
@@ -749,7 +750,7 @@ async fn test_rtc_peers_expire_while_bt_cutoff_unavailable() {
     TorrentSharding::cleanup_once(tracker.clone(), unavailable_bt_timeout, Duration::from_millis(1), false).await;
 
     let entry = tracker.get_torrent(info_hash).expect("torrent must survive");
-    assert!(entry.rtc_peers.is_empty(), "RTC peers must expire on their own cutoff");
+    assert!(entry.rtc_peers().is_empty(), "RTC peers must expire on their own cutoff");
     assert_eq!(entry.peers.len(), 1, "BT peers must survive an unavailable BT cutoff");
 }
 
@@ -816,11 +817,44 @@ async fn test_user_queue_holds_one_update_per_user_and_stale_activity_expires() 
     let queued = tracker.get_user_updates();
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[&user_id].1.uploaded, 100);
+    assert!(queued[&user_id].1.torrents_active.is_empty(), "the queue does not copy the map");
+    assert_eq!(tracker.get_user(user_id).unwrap().torrents_active.len(), 2, "the live user keeps it");
 
     // A torrent left without `event=stopped` drops out after the peer timeout.
     tracker.clean_user_active_torrents(Duration::from_secs(2700));
     let active = tracker.get_user(user_id).unwrap().torrents_active;
     assert!(active.contains_key(&fresh) && !active.contains_key(&stale));
+}
+
+#[tokio::test]
+async fn test_users_in_different_shards_are_all_found_listed_and_cleared() {
+    use std::collections::BTreeMap;
+    use torrust_actix::tracker::structs::user_entry_item::UserEntryItem;
+    use torrust_actix::tracker::structs::user_id::UserId;
+
+    let tracker: common::TestTracker = common::create_test_tracker().await;
+    // First bytes 0, 1 and 255: three different shards.
+    let ids: Vec<UserId> = [0u8, 1, 255].iter().map(|&b| UserId([b; 20])).collect();
+    for (n, id) in ids.iter().enumerate() {
+        tracker.add_user(*id, UserEntryItem {
+            key: UserId([0x40 + n as u8; 20]), user_id: Some(n as u64), user_uuid: None, uploaded: 0, downloaded: 0,
+            completed: 0, updated: 0, active: 1, torrents_active: BTreeMap::new(),
+        });
+    }
+    for (n, id) in ids.iter().enumerate() {
+        assert_eq!(tracker.check_user_key(UserId([0x40 + n as u8; 20])), Some(*id));
+    }
+    assert_eq!(tracker.get_users().keys().copied().collect::<Vec<_>>(), ids);
+    assert_eq!(tracker.get_stats().users, 3);
+
+    tracker.update_user_on_announce(ids[2], false, |user| user.uploaded = 7);
+    assert_eq!(tracker.get_user(ids[2]).unwrap().uploaded, 7);
+    assert!(tracker.remove_user(ids[1]).is_some());
+    assert_eq!(tracker.get_users().len(), 2);
+
+    tracker.clear_users();
+    assert!(tracker.get_users().is_empty() && tracker.check_user_key(UserId([0x40; 20])).is_none());
+    assert_eq!(tracker.get_stats().users, 0);
 }
 
 #[tokio::test]
@@ -838,8 +872,182 @@ async fn test_snapshots_spread_over_the_whole_swarm() {
     }
     let entry = tracker.get_torrent(info_hash).unwrap();
     let seen: HashSet<_> = (0..100)
-        .flat_map(|_| AnnounceEntry::from_entry(&entry, SnapshotMaps::Bt).peers)
+        .flat_map(|_| AnnounceEntry::from_entry(&entry, SnapshotMaps::Bt { ipv6: false, seeds: true }).peers)
         .map(|peer| peer.peer_id)
         .collect();
     assert!(seen.len() > 900, "only {} of 1000 peers were ever advertised", seen.len());
+}
+
+#[tokio::test]
+async fn test_announce_snapshot_holds_only_what_a_response_uses() {
+    // A leecher's response lists seeds then leechers of its own address family, at most 72, so
+    // the snapshot copies 73 of those in all (one spare for the client itself) and nothing else.
+    use torrust_actix::tracker::structs::announce_entry::SNAPSHOT_PEER_CAP;
+    let tracker: common::TestTracker = common::create_test_tracker().await;
+    let info_hash = common::random_info_hash();
+    for i in 0..100u32 {
+        let seed_id = common::random_peer_id();
+        let mut seed = common::create_test_peer(seed_id, IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i)), 6881);
+        seed.left = NumberOfBytes(0);
+        tracker.add_torrent_peer(info_hash, seed_id, seed, false);
+        let peer_id = common::random_peer_id();
+        tracker.add_torrent_peer(info_hash, peer_id, common::create_test_peer(peer_id, IpAddr::V4(Ipv4Addr::from(0x0b00_0000 + i)), 6881), false);
+        let v6_id = common::random_peer_id();
+        tracker.add_torrent_peer(info_hash, v6_id, common::create_test_peer(v6_id, IpAddr::V6(Ipv6Addr::new(0x20, 1, 0, 0, 0, 0, 0, i as u16)), 6881), false);
+    }
+    let leecher = common::random_peer_id();
+    let snapshot = tracker.add_torrent_peer(info_hash, leecher, common::create_test_peer(leecher, IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 6881), false).unwrap();
+    assert_eq!(snapshot.seeds.len() + snapshot.peers.len(), SNAPSHOT_PEER_CAP);
+    assert_eq!(snapshot.seeds.len(), SNAPSHOT_PEER_CAP, "seeds come first");
+    assert!(snapshot.seeds_ipv6.is_empty() && snapshot.peers_ipv6.is_empty(), "no other family");
+    assert_eq!(snapshot.counts.total_peers(), 201, "counts stay exact");
+
+    let seeder = common::random_peer_id();
+    let mut seed = common::create_test_peer(seeder, IpAddr::V6(Ipv6Addr::new(0x20, 2, 0, 0, 0, 0, 0, 1)), 6881);
+    seed.left = NumberOfBytes(0);
+    let snapshot = tracker.add_torrent_peer(info_hash, seeder, seed, false).unwrap();
+    assert!(snapshot.seeds_ipv6.is_empty(), "a seed is sent no seeds");
+    assert_eq!(snapshot.peers_ipv6.len(), SNAPSHOT_PEER_CAP);
+    assert!(snapshot.seeds.is_empty() && snapshot.peers.is_empty(), "no other family");
+}
+
+#[tokio::test]
+async fn test_ipv6_and_rtc_maps_exist_only_while_used() {
+    let tracker: common::TestTracker = common::create_test_tracker().await;
+    let info_hash = common::random_info_hash();
+    let v4 = common::random_peer_id();
+    tracker.add_torrent_peer(info_hash, v4, common::create_test_peer(v4, IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 6881), false);
+    assert!(tracker.get_torrent(info_hash).unwrap().extra.is_none(), "an IPv4-only torrent has no extra maps");
+
+    let v6 = common::random_peer_id();
+    let v6_peer = common::create_test_peer(v6, IpAddr::V6(Ipv6Addr::new(0x20, 1, 0, 0, 0, 0, 0, 1)), 6881);
+    tracker.add_torrent_peer(info_hash, v6, v6_peer, false);
+    let entry = tracker.get_torrent(info_hash).unwrap();
+    assert_eq!(entry.peers_ipv6().len(), 1);
+    assert_eq!(entry.maps().iter().map(|(map, ..)| map.len()).sum::<usize>(), 2);
+
+    tracker.remove_torrent_peer(info_hash, v6, true, false, None);
+    let entry = tracker.get_torrent(info_hash).unwrap();
+    assert!(entry.extra.is_none(), "dropped once its last peer left");
+    assert_eq!(entry.peers.len(), 1);
+}
+
+#[tokio::test]
+async fn test_update_queue_keeps_what_changed_during_a_flush() {
+    use torrust_actix::tracker::enums::updates_action::UpdatesAction;
+    use torrust_actix::tracker::structs::torrent_counts::TorrentCounts;
+    use torrust_actix::tracker::types::torrents_updates::TorrentUpdateQueue;
+
+    let queue = TorrentUpdateQueue::default();
+    let (changed, unchanged) = (common::random_info_hash(), common::random_info_hash());
+    let counts = |seeds| TorrentCounts { seeds_ipv4: seeds, ..Default::default() };
+    assert!(queue.insert(changed, counts(1), UpdatesAction::Add));
+    assert!(queue.insert(unchanged, counts(1), UpdatesAction::Add));
+    assert!(!queue.insert(changed, counts(2), UpdatesAction::Add), "one slot per key");
+
+    // A flush saves a snapshot; `changed` is updated again while it runs.
+    let flushed = queue.snapshot();
+    queue.insert(changed, counts(3), UpdatesAction::Add);
+    assert_eq!(queue.retire(&flushed), 1, "only the untouched entry is retired");
+    let left = queue.snapshot();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[&changed].1.seeds_ipv4, 3);
+
+    // A failed flush restores what it drained, unless the key got a newer update meanwhile.
+    let drained = queue.drain();
+    queue.insert(changed, counts(4), UpdatesAction::Add);
+    assert_eq!(queue.restore(drained), 0);
+    assert_eq!(queue.snapshot()[&changed].1.seeds_ipv4, 4);
+}
+
+#[tokio::test]
+async fn test_concurrent_announces_stops_and_cleanup_keep_counts_and_queue_exact() {
+    // Each torrent has its own lock under a shared shard lock. Threads announce, stop and re-join
+    // peers on torrents of one shard while the cleanup empties them, and torrents are dropped and
+    // re-created all the while. Afterwards the counters must match the swarms, and each torrent's
+    // queued update must be its final state: an update is queued under the lock that made it.
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use torrust_actix::tracker::enums::updates_action::UpdatesAction;
+    use torrust_actix::tracker::structs::info_hash::InfoHash;
+    use torrust_actix::tracker::structs::torrent_counts::TorrentCounts;
+    use torrust_actix::tracker::structs::torrent_tracker::TorrentTracker;
+
+    let config = common::build_test_config(|c| c.database_structure.torrents.persistent = Some(true));
+    let tracker = std::sync::Arc::new(TorrentTracker::new(std::sync::Arc::new(config), false).await);
+    // One shard, so every thread contends on the same shard lock.
+    let hashes: Vec<InfoHash> = (0..4u8).map(|i| { let mut h = [7u8; 20]; h[1] = i; InfoHash(h) }).collect();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let cleaner = scope.spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            while !done.load(Ordering::Relaxed) {
+                runtime.block_on(TorrentSharding::cleanup_once(tracker.clone(), Duration::ZERO, Duration::ZERO, true));
+            }
+        });
+        let workers: Vec<_> = (0..8u8).map(|thread| {
+            let (tracker, hashes) = (&tracker, &hashes);
+            scope.spawn(move || {
+                let peers: Vec<_> = (0..16).map(|_| common::random_peer_id()).collect();
+                for round in 0..20_000usize {
+                    let info_hash = hashes[round % hashes.len()];
+                    let peer_id = peers[(round * 7 + thread as usize) % peers.len()];
+                    if round % 3 == 2 {
+                        tracker.remove_torrent_peer(info_hash, peer_id, false, false, None);
+                    } else {
+                        let mut peer = common::create_test_peer(peer_id, IpAddr::V4(Ipv4Addr::new(10, 0, thread, 1)), 6881);
+                        if round % 2 == 0 {
+                            peer.left = torrust_actix::common::structs::number_of_bytes::NumberOfBytes(0);
+                        }
+                        tracker.add_torrent_peer(info_hash, peer_id, peer, round % 5 == 0);
+                    }
+                }
+            })
+        }).collect();
+        workers.into_iter().for_each(|w| w.join().unwrap());
+        done.store(true, Ordering::Relaxed);
+        cleaner.join().unwrap();
+    });
+
+    let stats = tracker.get_stats();
+    let (mut torrents, mut seeds, mut peers) = (0i64, 0i64, 0i64);
+    let updates = tracker.get_torrent_updates();
+    for info_hash in &hashes {
+        match tracker.get_torrent(*info_hash) {
+            Some(entry) => {
+                let counts = TorrentCounts::from(&entry);
+                torrents += 1;
+                seeds += (counts.seeds_ipv4 + counts.seeds_ipv6) as i64;
+                peers += (counts.peers_ipv4 + counts.peers_ipv6) as i64;
+                assert_eq!(updates.get(info_hash), Some(&(counts, UpdatesAction::Add)), "queued update is the final state");
+            }
+            None => assert_eq!(updates.get(info_hash).map(|(_, action)| *action), Some(UpdatesAction::Remove)),
+        }
+    }
+    assert_eq!((stats.torrents, stats.seeds, stats.peers), (torrents, seeds, peers));
+}
+
+#[tokio::test]
+async fn test_a_torrent_refilled_while_it_is_being_dropped_is_kept() {
+    // Four peers join and leave one torrent over and over, so it keeps emptying (and being
+    // dropped) while other threads refill it. A torrent with a peer in it must never be dropped.
+    use torrust_actix::tracker::structs::info_hash::InfoHash;
+    let tracker: common::TestTracker = common::create_test_tracker().await;
+    let info_hash = InfoHash([9; 20]);
+    let peers: Vec<_> = (0..4).map(|_| common::random_peer_id()).collect();
+    std::thread::scope(|scope| {
+        for (n, peer_id) in peers.iter().enumerate() {
+            let tracker = &tracker;
+            scope.spawn(move || {
+                for _ in 0..50_000 {
+                    let peer = common::create_test_peer(*peer_id, IpAddr::V4(Ipv4Addr::new(10, 0, 0, n as u8)), 6881);
+                    tracker.add_torrent_peer(info_hash, *peer_id, peer, false);
+                    tracker.remove_torrent_peer(info_hash, *peer_id, false, false, None);
+                }
+            });
+        }
+    });
+    // Every peer left last, so the torrent is gone and nothing is counted.
+    let stats = tracker.get_stats();
+    assert!(tracker.get_torrent(info_hash).is_none());
+    assert_eq!((stats.torrents, stats.seeds, stats.peers), (0, 0, 0));
 }

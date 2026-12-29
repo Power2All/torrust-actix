@@ -169,3 +169,33 @@ async fn test_stats_http_tcp_separation() {
     let stats = tracker.get_stats();
     assert_eq!(stats.tcp6_announces_handled, 3, "TCP6 announces should be tracked");
 }
+#[tokio::test]
+async fn test_stats_counted_on_many_threads_add_up() {
+    // Each thread counts into its own stripe; a read sums them, with `base`, which takes the
+    // large deltas and set values.
+    let tracker: common::TestTracker = common::create_test_tracker().await;
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for _ in 0..10_000 {
+                    tracker.update_stats(StatsEvent::Udp4AnnouncesHandled, 1);
+                    tracker.update_stats(StatsEvent::Peers, 1);
+                }
+                for _ in 0..4_000 {
+                    tracker.update_stats(StatsEvent::Peers, -1);
+                }
+            });
+        }
+    });
+    let stats = tracker.get_stats();
+    assert_eq!(stats.udp4_announces_handled, 80_000);
+    assert_eq!(stats.peers, 48_000);
+
+    // A huge delta saturates instead of wrapping, and a set value replaces every stripe's delta.
+    tracker.update_stats(StatsEvent::Completed, i64::MAX);
+    tracker.update_stats(StatsEvent::Completed, i64::MAX);
+    tracker.update_stats(StatsEvent::Completed, 1);
+    assert_eq!(tracker.get_stats().completed, i64::MAX);
+    tracker.set_stats(StatsEvent::Peers, 7);
+    assert_eq!(tracker.get_stats().peers, 7);
+}
