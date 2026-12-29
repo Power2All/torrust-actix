@@ -3,24 +3,12 @@ use crate::stats::enums::stats_event::StatsEvent;
 use crate::stats::structs::stats_atomics::StatsAtomics;
 use crate::tracker::structs::torrent_tracker::TorrentTracker;
 use crate::udp::enums::response::Response;
-use crate::udp::enums::simple_proxy_protocol::SppParseResult;
 use crate::udp::enums::udp_reply::UdpReply;
 use crate::udp::structs::parse_pool::ParsePool;
 use crate::udp::structs::udp_packet::UdpPacket;
 use crate::udp::structs::udp_server::UdpServer;
-use crate::udp::udp::{
-    has_spp_magic,
-    parse_spp_header
-};
-use crate::websocket::enums::protocol_type::ProtocolType;
-use crate::websocket::enums::request_type::RequestType;
-use crate::websocket::websocket::forward_request;
 use crossbeam_queue::ArrayQueue;
-use log::{
-    debug,
-    info,
-    warn
-};
+use log::info;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -88,13 +76,15 @@ impl ParsePool {
                         }
                         for packet in batch.drain(..) {
                             if is_slave_mode {
-                                Self::handle_slave_forward(
+                                UdpServer::forward_to_master(
                                     &tracker_cloned,
-                                    packet,
+                                    packet.reply,
+                                    packet.remote_addr,
+                                    &packet.data,
                                     simple_proxy_protocol,
                                     &proxy_addrs,
-                                ).await;
-                            } else if let Some(response) = UdpServer::answer(
+                                );
+                            } else if let Some((response, prefix)) = UdpServer::answer(
                                 &tracker_cloned,
                                 packet.remote_addr,
                                 &packet.data,
@@ -102,7 +92,7 @@ impl ParsePool {
                                 simple_proxy_protocol,
                                 &proxy_addrs
                             ).await {
-                                Self::queue_reply(&tracker_cloned, &mut sends, packet.reply, packet.remote_addr, response).await;
+                                Self::queue_reply(&tracker_cloned, &mut sends, packet.reply, packet.remote_addr, prefix, response).await;
                             }
                         }
                         Self::flush_replies(&mut sends).await;
@@ -126,11 +116,11 @@ impl ParsePool {
 
     /// Encodes a reply into the batch of its socket, sending that batch first when it is full.
     #[cfg(target_os = "linux")]
-    async fn queue_reply(tracker: &TorrentTracker, sends: &mut PendingSends, reply: UdpReply, remote_addr: SocketAddr, response: Response) {
+    async fn queue_reply(tracker: &TorrentTracker, sends: &mut PendingSends, reply: UdpReply, remote_addr: SocketAddr, prefix: &[u8], response: Response) {
         let socket = match reply {
             UdpReply::Socket(socket) => socket,
             #[allow(unreachable_patterns)]
-            other => return UdpServer::send_response(tracker, other, remote_addr, response).await,
+            other => return UdpServer::send_response(tracker, other, remote_addr, prefix, response).await,
         };
         let index = match sends.iter().position(|(s, _)| Arc::ptr_eq(s, &socket)) {
             Some(index) => index,
@@ -140,12 +130,12 @@ impl ParsePool {
             }
         };
         let (socket, batch) = &mut sends[index];
-        UdpServer::batch_reply(tracker, socket, batch, remote_addr, response).await;
+        UdpServer::batch_reply(tracker, socket, batch, remote_addr, prefix, response).await;
     }
 
     #[cfg(not(target_os = "linux"))]
-    async fn queue_reply(tracker: &TorrentTracker, _sends: &mut PendingSends, reply: UdpReply, remote_addr: SocketAddr, response: Response) {
-        UdpServer::send_response(tracker, reply, remote_addr, response).await;
+    async fn queue_reply(tracker: &TorrentTracker, _sends: &mut PendingSends, reply: UdpReply, remote_addr: SocketAddr, prefix: &[u8], response: Response) {
+        UdpServer::send_response(tracker, reply, remote_addr, prefix, response).await;
     }
 
     /// Sends every queued reply.
@@ -158,62 +148,4 @@ impl ParsePool {
 
     #[cfg(not(target_os = "linux"))]
     async fn flush_replies(_sends: &mut PendingSends) {}
-
-    /// Resolves the effective client address for a datagram carrying a Simple Proxy Protocol
-    /// header.
-    ///
-    /// `proxy_addrs` lists the sources permitted to speak SPP; the header is unauthenticated, so
-    /// honouring it from an arbitrary sender lets anyone choose their recorded address. An empty
-    /// list trusts any sender, which configuration validation warns about at startup.
-    pub(crate) fn extract_spp_info<'a>(remote_addr: SocketAddr, data: &'a [u8], proxy_addrs: &[std::net::IpAddr]) -> (SocketAddr, &'a [u8]) {
-        if !proxy_addrs.is_empty() && !proxy_addrs.contains(&remote_addr.ip()) {
-            if has_spp_magic(data) {
-                debug!(
-                    "[UDP SPP] Ignoring proxy header from untrusted source {remote_addr}"
-                );
-            }
-            return (remote_addr, data);
-        }
-        match parse_spp_header(data) {
-            SppParseResult::Found { header, payload_offset } => {
-                debug!(
-                    "[UDP SPP] Extracted real client address: {} (proxy: {})",
-                    header.client_socket_addr(),
-                    header.proxy_socket_addr()
-                );
-                (header.client_socket_addr(), &data[payload_offset..])
-            }
-            SppParseResult::NotPresent => {
-                (remote_addr, data)
-            }
-            SppParseResult::Malformed(msg) => {
-                warn!("[UDP SPP] Malformed SPP header: {msg}");
-                (remote_addr, data)
-            }
-        }
-    }
-
-    async fn handle_slave_forward(tracker: &Arc<TorrentTracker>, packet: UdpPacket, simple_proxy_protocol: bool, proxy_addrs: &[std::net::IpAddr]) {
-        let (effective_addr, payload_data) = if simple_proxy_protocol {
-            let (addr, slice) = Self::extract_spp_info(packet.remote_addr, &packet.data, proxy_addrs);
-            (addr, slice.to_vec())
-        } else {
-            (packet.remote_addr, packet.data.to_vec())
-        };
-        match forward_request(
-            tracker,
-            ProtocolType::Udp,
-            RequestType::UdpPacket,
-            effective_addr.ip(),
-            effective_addr.port(),
-            payload_data,
-        ).await {
-            Ok(response) => {
-                UdpServer::send_packet(packet.reply, &packet.remote_addr, &response.payload).await;
-            }
-            Err(e) => {
-                debug!("[UDP SLAVE] Failed to forward packet to master: {e}");
-            }
-        }
-    }
 }

@@ -10,4 +10,7 @@ pub enum ForwardError {
     ConnectionLost,
     #[error("Encoding error: {0}")]
     EncodingError(String),
+    /// Too many requests already wait for the master; see `MAX_IN_FLIGHT`.
+    #[error("Cluster overloaded")]
+    Overloaded,
 }

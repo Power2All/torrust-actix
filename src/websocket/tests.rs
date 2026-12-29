@@ -678,4 +678,34 @@ mod websocket_tests {
         let debug_str = format!("{:?}", announce);
         assert_eq!(debug_str, "Announce");
     }
+
+    #[test]
+    fn test_slave_requests_waiting_are_capped_and_released() {
+        use crate::websocket::structs::slave_client_state::{SlaveClientState, MAX_IN_FLIGHT};
+        use std::sync::atomic::Ordering;
+
+        let state = SlaveClientState::default();
+        let mut receivers = Vec::with_capacity(MAX_IN_FLIGHT);
+        for _ in 0..MAX_IN_FLIGHT {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            assert!(state.register(state.next_request_id(), tx));
+            receivers.push(rx);
+        }
+        // One more than the cap is refused and leaves nothing behind.
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        assert!(!state.register(state.next_request_id(), tx));
+        assert_eq!(state.in_flight.load(Ordering::Relaxed), MAX_IN_FLIGHT);
+
+        // Answering one frees its place; an unknown id frees nothing.
+        assert!(state.take(1).is_some());
+        assert!(state.take(1).is_none());
+        assert_eq!(state.in_flight.load(Ordering::Relaxed), MAX_IN_FLIGHT - 1);
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        assert!(state.register(state.next_request_id(), tx));
+
+        // A lost connection fails everything waiting: each waiter sees its sender dropped.
+        state.fail_all();
+        assert_eq!(state.in_flight.load(Ordering::Relaxed), 0);
+        assert!(receivers.last_mut().unwrap().try_recv().is_err());
+    }
 }

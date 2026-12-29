@@ -508,3 +508,102 @@ fn test_udp_server_answers_every_client_from_its_receive_threads() {
     }
     main_runtime.shutdown_background();
 }
+
+#[test]
+fn test_a_standalone_server_answers_cloudflare_spp_with_the_header() {
+    // Cloudflare: "your origin must also prepend packets meant for the client with the same
+    // header". The tracker records the client from the header and echoes the header back.
+    use torrust_actix::udp::udp::{udp_service, SPP_MAGIC};
+
+    let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let server_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let config = Arc::new(common::build_test_config(|config| {
+        let udp = &mut config.udp_server[0];
+        udp.enabled = true;
+        udp.bind_address = server_addr.to_string();
+        udp.worker_threads = 2;
+        udp.simple_proxy_protocol = true;
+        udp.proxy_addresses = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    }));
+    let main_runtime = tokio::runtime::Runtime::new().unwrap();
+    let udp_runtime = Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap());
+    let tracker = Arc::new(main_runtime.block_on(torrust_actix::tracker::structs::torrent_tracker::TorrentTracker::new(config.clone(), false)));
+    let (shutdown, rx) = tokio::sync::watch::channel(false);
+    main_runtime.block_on(udp_service(&config.udp_server[0], tracker.clone(), rx, udp_runtime.clone()));
+
+    let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    client.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+    client.connect(server_addr).unwrap();
+    let mut header = Vec::new();
+    header.extend_from_slice(&SPP_MAGIC.to_be_bytes());
+    header.extend_from_slice(&Ipv4Addr::new(10, 9, 8, 7).to_ipv6_mapped().octets());
+    header.extend_from_slice(&Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped().octets());
+    header.extend_from_slice(&51413u16.to_be_bytes());
+    header.extend_from_slice(&6969u16.to_be_bytes());
+    let mut reply = [0u8; 2048];
+
+    let mut connect = header.clone();
+    connect.extend_from_slice(&PROTOCOL_IDENTIFIER.to_be_bytes());
+    connect.extend_from_slice(&0u32.to_be_bytes());
+    connect.extend_from_slice(&77u32.to_be_bytes());
+    let len = udp_exchange(&client, &connect, &mut reply);
+    assert_eq!(len, header.len() + 16);
+    assert_eq!(reply[..header.len()], header[..], "the reply starts with the header it answers");
+    assert_eq!(reply[header.len()..header.len() + 8], [0, 0, 0, 0, 0, 0, 0, 77]);
+    let connection_id: [u8; 8] = reply[header.len() + 8..header.len() + 16].try_into().unwrap();
+
+    let info_hash = [3u8; 20];
+    let mut announce = header.clone();
+    announce.extend_from_slice(&connection_id);
+    announce.extend_from_slice(&1u32.to_be_bytes());
+    announce.extend_from_slice(&78u32.to_be_bytes());
+    announce.extend_from_slice(&info_hash);
+    announce.extend_from_slice(&[5u8; 20]);
+    announce.extend_from_slice(&0u64.to_be_bytes());
+    announce.extend_from_slice(&100u64.to_be_bytes());
+    announce.extend_from_slice(&0u64.to_be_bytes());
+    announce.extend_from_slice(&2u32.to_be_bytes());
+    announce.extend_from_slice(&0u32.to_be_bytes());
+    announce.extend_from_slice(&0u32.to_be_bytes());
+    announce.extend_from_slice(&10i32.to_be_bytes());
+    announce.extend_from_slice(&6881u16.to_be_bytes());
+    let len = udp_exchange(&client, &announce, &mut reply);
+    assert!(len >= header.len() + 20);
+    assert_eq!(reply[..header.len()], header[..]);
+    assert_eq!(reply[header.len()..header.len() + 4], 1u32.to_be_bytes());
+
+    let torrent = tracker.get_torrent(torrust_actix::tracker::structs::info_hash::InfoHash(info_hash)).unwrap();
+    let peer = torrent.peers.values().next().unwrap();
+    assert_eq!(peer.peer_addr.ip(), IpAddr::V4(Ipv4Addr::new(10, 9, 8, 7)), "the peer is the client in the header, not the proxy");
+
+    // Without a header the same server answers plainly.
+    let mut plain = [0u8; 16];
+    plain[..8].copy_from_slice(&PROTOCOL_IDENTIFIER.to_be_bytes());
+    plain[12..].copy_from_slice(&79u32.to_be_bytes());
+    let len = udp_exchange(&client, &plain, &mut reply);
+    assert_eq!(len, 16);
+    assert_eq!(reply[..8], [0, 0, 0, 0, 0, 0, 0, 79]);
+
+    shutdown.send(true).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    if let Ok(udp_runtime) = Arc::try_unwrap(udp_runtime) {
+        udp_runtime.shutdown_background();
+    }
+    main_runtime.shutdown_background();
+}
+
+#[tokio::test]
+async fn test_no_connection_id_looks_like_a_spp_header() {
+    // A direct client's announce starts with its connection id; one starting with the SPP magic
+    // would be taken for a Cloudflare proxy header and misread. About 1 in 65,536 raw ids does,
+    // so 400,000 addresses would meet several.
+    use torrust_actix::udp::structs::udp_server::UdpServer;
+    use torrust_actix::udp::udp::has_spp_magic;
+
+    for i in 0..400_000u32 {
+        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(i.wrapping_mul(2_654_435_761))), (i % 60_000) as u16 + 1024);
+        let connection_id = UdpServer::get_connection_id(&address).await;
+        assert!(!has_spp_magic(&connection_id.0.to_be_bytes()), "connection id {:016x} for {address} starts with the SPP magic", connection_id.0);
+        assert!(UdpServer::connection_id_valid(&address, connection_id));
+    }
+}

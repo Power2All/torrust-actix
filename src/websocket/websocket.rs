@@ -19,7 +19,6 @@ use crate::websocket::structs::cluster_request::ClusterRequest;
 use crate::websocket::structs::cluster_response::ClusterResponse;
 use crate::websocket::structs::slave_client_state::SlaveClientState;
 use crate::websocket::structs::websocket_service_data::WebSocketServiceData;
-use crate::websocket::types::SlaveSenderChannel;
 use bip_bencode::{
     ben_bytes,
     ben_int,
@@ -242,12 +241,25 @@ pub async fn websocket_master_service(
     let config = tracker.config.clone();
     let master_id = format!("{:032x}", rand::random::<u128>());
     info!("[WEBSOCKET MASTER] Master UUID: {master_id}");
+    let cluster = &config.tracker_config;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .thread_name("cluster")
+        .worker_threads(cluster.cluster_threads.max(1) as usize)
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| {
+            error!("[WEBSOCKET MASTER] Unable to start the request runtime: {e}");
+            exit(1);
+        });
+    let handle = runtime.handle().clone();
+    // Lives until the process exits, like `main`'s runtimes: dropping one inside async code panics.
+    std::mem::forget(runtime);
     let service_data = Arc::new(WebSocketServiceData {
         tracker: tracker.clone(),
         config: config.clone(),
         master_id,
+        runtime: handle,
     });
-    let cluster = &config.tracker_config;
     let tls_config = cluster.cluster_ssl.then(|| load_tls(
         "WEBSOCKET MASTER",
         &format!("Starting WSS server on {addr}"),
@@ -309,11 +321,7 @@ pub async fn websocket_handler(
     Ok(response)
 }
 
-pub static SLAVE_CLIENT: std::sync::LazyLock<parking_lot::RwLock<SlaveClientState>> =
-    std::sync::LazyLock::new(|| parking_lot::RwLock::new(SlaveClientState::default()));
-
-pub static SLAVE_SENDER: std::sync::LazyLock<SlaveSenderChannel> =
-    std::sync::LazyLock::new(|| parking_lot::RwLock::new(None));
+pub static SLAVE_CLIENT: std::sync::LazyLock<SlaveClientState> = std::sync::LazyLock::new(SlaveClientState::default);
 
 /// Assigns a request id, sends a client request (announce, scrape or raw UDP packet) to the
 /// cluster master and awaits the matching response.
@@ -330,42 +338,30 @@ pub async fn forward_request(
     client_port: u16,
     payload: Vec<u8>,
 ) -> Result<ClusterResponse, ForwardError> {
-    let (request_id, encoding) = {
-        let mut state = SLAVE_CLIENT.write();
-        (state.next_request_id(), state.encoding.clone())
-    };
-    let Some(encoding) = encoding else {
+    if SLAVE_CLIENT.link.read().is_none() {
         return Err(ForwardError::NotConnected);
-    };
-    let request = ClusterRequest::new(request_id, protocol, request_type, client_ip, client_port, payload);
-    let encoded = match encode(&encoding, &request) {
-        Ok(data) => data,
-        Err(e) => return Err(ForwardError::EncodingError(e.to_string())),
-    };
+    }
+    let request_id = SLAVE_CLIENT.next_request_id();
     let (tx, rx) = tokio::sync::oneshot::channel();
-    {
-        let mut state = SLAVE_CLIENT.write();
-        state.pending_requests.insert(request_id, tx);
+    // Registered before it is sent, so the answer always finds it.
+    if !SLAVE_CLIENT.register(request_id, tx) {
+        return Err(ForwardError::Overloaded);
     }
-    let send_result = {
-        let sender_guard = SLAVE_SENDER.read();
-        if let Some(sender) = sender_guard.as_ref() {
-            sender.send(encoded).map_err(|_| ())
-        } else {
-            Err(())
+    let sent = match SLAVE_CLIENT.link.read().as_ref() {
+        None => Err(ForwardError::NotConnected),
+        Some((encoding, sender)) => {
+            let request = ClusterRequest::new(request_id, protocol, request_type, client_ip, client_port, payload);
+            match encode(encoding, &request) {
+                Ok(encoded) => sender.send(encoded).map_err(|_| ForwardError::ConnectionLost),
+                Err(e) => Err(ForwardError::EncodingError(e.to_string())),
+            }
         }
     };
-    if let Ok(()) = send_result {
-        tracker.update_stats(StatsEvent::WsRequestsSent, 1);
-    } else {
-        let mut state = SLAVE_CLIENT.write();
-        state.pending_requests.remove(&request_id);
-        let sender_guard = SLAVE_SENDER.read();
-        if sender_guard.is_none() {
-            return Err(ForwardError::NotConnected);
-        }
-        return Err(ForwardError::ConnectionLost);
+    if let Err(e) = sent {
+        SLAVE_CLIENT.take(request_id);
+        return Err(e);
     }
+    tracker.update_stats(StatsEvent::WsRequestsSent, 1);
     let timeout_duration = std::time::Duration::from_secs(tracker.config.tracker_config.cluster_request_timeout);
     match tokio::time::timeout(timeout_duration, rx).await {
         Ok(Ok(response)) => {
@@ -383,10 +379,7 @@ pub async fn forward_request(
             Err(ForwardError::ConnectionLost)
         }
         Err(_) => {
-            {
-                let mut state = SLAVE_CLIENT.write();
-                state.pending_requests.remove(&request_id);
-            }
+            SLAVE_CLIENT.take(request_id);
             tracker.update_stats(StatsEvent::WsTimeouts, 1);
             Err(ForwardError::Timeout)
         }
@@ -420,18 +413,8 @@ pub async fn start_slave_client(tracker: Arc<TorrentTracker>) {
                 error!("[WEBSOCKET SLAVE] Connection error: {e}");
             }
         }
-        {
-            let mut state = SLAVE_CLIENT.write();
-            state.encoding = None;
-            for (_, sender) in state.pending_requests.drain() {
-                let _ = sender.send(ClusterResponse::error(0, "Connection lost".to_string()));
-            }
-        }
-        {
-            let mut sender_guard = SLAVE_SENDER.write();
-            *sender_guard = None;
-        }
-        tracker.update_stats(StatsEvent::WsConnectionsActive, -1);
+        *SLAVE_CLIENT.link.write() = None;
+        SLAVE_CLIENT.fail_all();
         tracker.update_stats(StatsEvent::WsReconnects, 1);
         info!(
             "[WEBSOCKET SLAVE] Reconnecting in {reconnect_interval} seconds..."
@@ -493,18 +476,21 @@ async fn connect_to_master(
     );
     tracker.update_stats(StatsEvent::WsAuthSuccess, 1);
     tracker.update_stats(StatsEvent::WsConnectionsActive, 1);
-    {
-        let mut state = SLAVE_CLIENT.write();
-        state.encoding = Some(encoding.clone());
-    }
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-    {
-        let mut sender_guard = SLAVE_SENDER.write();
-        *sender_guard = Some(tx);
-    }
+    *SLAVE_CLIENT.link.write() = Some((encoding.clone(), tx));
+    // Writes every request queued by the time it gets to run, then flushes once: one write to
+    // the socket (and one TLS record) per batch instead of per request.
     let write_handle = tokio::spawn(async move {
-        while let Some(data) = rx.recv().await {
-            if write.send(Message::Binary(data.into())).await.is_err() {
+        'writer: while let Some(data) = rx.recv().await {
+            if write.feed(Message::Binary(data.into())).await.is_err() {
+                break;
+            }
+            while let Ok(data) = rx.try_recv() {
+                if write.feed(Message::Binary(data.into())).await.is_err() {
+                    break 'writer;
+                }
+            }
+            if write.flush().await.is_err() {
                 break;
             }
         }
@@ -535,6 +521,7 @@ async fn connect_to_master(
         }
     }
     write_handle.abort();
+    tracker.update_stats(StatsEvent::WsConnectionsActive, -1);
     Ok(())
 }
 
@@ -546,8 +533,7 @@ fn handle_response(encoding: &ClusterEncoding, data: &[u8]) {
             return;
         }
     };
-    let mut state = SLAVE_CLIENT.write();
-    if let Some(sender) = state.pending_requests.remove(&response.request_id) {
+    if let Some(sender) = SLAVE_CLIENT.take(response.request_id) {
         let _ = sender.send(response);
     } else {
         warn!(
@@ -566,6 +552,7 @@ pub fn create_cluster_error_response(error: &ForwardError) -> Vec<u8> {
         ForwardError::MasterError(msg) => msg.as_str(),
         ForwardError::ConnectionLost => "Cluster connection lost",
         ForwardError::EncodingError(_) => "Cluster encoding error",
+        ForwardError::Overloaded => "Cluster overloaded",
     };
     bencode_failure(message)
 }
