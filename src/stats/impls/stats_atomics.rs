@@ -58,7 +58,7 @@ impl Default for StatsAtomics {
 #[inline]
 fn saturating_add(counter: &AtomicI64, value: i64)
 {
-    let _ = counter.fetch_update(Ordering::Release, Ordering::Acquire, |current| Some(current.saturating_add(value)));
+    let _ = counter.try_update(Ordering::Release, Ordering::Acquire, |current| Some(current.saturating_add(value)));
 }
 
 impl StatsAtomics {

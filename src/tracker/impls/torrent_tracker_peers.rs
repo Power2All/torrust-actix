@@ -88,7 +88,7 @@ impl TorrentTracker {
             return true;
         }
         self.stats.base.torrents
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 ((current as u64) < cap).then_some(current + 1)
             })
             .is_ok()
