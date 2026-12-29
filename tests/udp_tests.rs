@@ -381,3 +381,27 @@ async fn test_udp_replies_only_where_a_reply_belongs() {
         other => panic!("expected an error reply, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn test_a_full_parse_queue_counts_the_packets_it_drops() {
+    // Packets that do not fit the queue between the receive threads and the workers used to be
+    // dropped with only a debug log line; `udp_queue_dropped` now counts them. No workers are
+    // started, so nothing drains the queue.
+    use smallvec::SmallVec;
+    use torrust_actix::udp::enums::udp_reply::UdpReply;
+    use torrust_actix::udp::structs::parse_pool::ParsePool;
+    use torrust_actix::udp::structs::udp_packet::UdpPacket;
+
+    let tracker = common::create_test_tracker().await;
+    let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let pool = ParsePool::new(4, 1, tracker.stats.clone());
+    for port in 0..10u16 {
+        pool.push(UdpPacket {
+            remote_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1000 + port),
+            data: SmallVec::from_slice(&[0u8; 16]),
+            reply: UdpReply::Socket(socket.clone()),
+        });
+    }
+    assert_eq!(pool.payload.len(), 4);
+    assert_eq!(tracker.get_stats().udp_queue_dropped, 6);
+}

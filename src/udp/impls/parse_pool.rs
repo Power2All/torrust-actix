@@ -1,4 +1,6 @@
 use crate::config::enums::cluster_mode::ClusterMode;
+use crate::stats::enums::stats_event::StatsEvent;
+use crate::stats::structs::stats_atomics::StatsAtomics;
 use crate::tracker::structs::torrent_tracker::TorrentTracker;
 use crate::udp::enums::response::Response;
 use crate::udp::enums::simple_proxy_protocol::SppParseResult;
@@ -46,7 +48,7 @@ impl Drop for ParsePool {
 
 impl ParsePool {
     /// Creates the bounded packet queue shared between receive backends and parse workers.
-    pub fn new(capacity: usize, threads: usize) -> ParsePool {
+    pub fn new(capacity: usize, threads: usize, stats: Arc<StatsAtomics>) -> ParsePool {
         let tokio_udp = tokio::runtime::Builder::new_multi_thread()
             .thread_name("worker")
             .worker_threads(threads)
@@ -57,6 +59,16 @@ impl ParsePool {
             payload: Arc::new(ArrayQueue::new(capacity)),
             notify: Arc::new(tokio::sync::Notify::new()),
             udp_runtime: Some(tokio_udp),
+            stats,
+        }
+    }
+
+    /// Queues a received packet for the workers. A full queue drops it and counts the drop
+    /// (`udp_queue_dropped`), so a queue too small for the traffic shows in the statistics.
+    #[inline]
+    pub fn push(&self, packet: UdpPacket) {
+        if self.payload.push(packet).is_err() {
+            self.stats.update_stats(StatsEvent::UdpQueueDropped, 1);
         }
     }
 
@@ -165,7 +177,6 @@ impl ParsePool {
             UdpServer::send_batch(socket, batch).await;
         }
         if let Err(error) = response.write(batch.push(remote_addr)) {
-            use crate::stats::enums::stats_event::StatsEvent;
             batch.pop();
             tracker.update_stats_by_family(remote_addr.ip(), StatsEvent::Udp4InvalidRequest, StatsEvent::Udp6InvalidRequest, 1);
             debug!("could not write response to bytes: {error}");

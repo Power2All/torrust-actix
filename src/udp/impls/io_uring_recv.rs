@@ -9,7 +9,6 @@ use io_uring::{
     IoUring
 };
 use log::{
-    debug,
     error,
     info
 };
@@ -129,9 +128,7 @@ pub fn run(socket: Arc<UdpSocket>, parse_pool: Arc<ParsePool>, rx: tokio::sync::
                         data: SmallVec::from_slice(&slots.bufs[slot][..len]),
                         reply: UdpReply::Socket(socket.clone()),
                     };
-                    if parse_pool.payload.push(packet).is_err() {
-                        debug!("Parse pool queue full, dropping packet");
-                    }
+                    parse_pool.push(packet);
                 }
             }
         }

@@ -286,12 +286,12 @@ fn main() -> std::io::Result<()>
                                              stats.udp6_connections_handled, stats.udp6_announces_handled, stats.udp6_scrapes_handled));
 
                             info!(
-                                "[STATS UDP] IPv4: Conn:{} ({}s) A:{} ({}s) S:{} ({}s) IR:{} BR:{} | IPv6: Conn:{} ({}s) A:{} ({}s) S:{} ({}s) IR:{} BR:{} | Q:{}",
+                                "[STATS UDP] IPv4: Conn:{} ({}s) A:{} ({}s) S:{} ({}s) IR:{} BR:{} | IPv6: Conn:{} ({}s) A:{} ({}s) S:{} ({}s) IR:{} BR:{} | Q:{} QD:{}",
                                 stats.udp4_connections_handled, udp_c4_ps, stats.udp4_announces_handled, udp_a4_ps, stats.udp4_scrapes_handled, udp_s4_ps,
                                 stats.udp4_invalid_request, stats.udp4_bad_request,
                                 stats.udp6_connections_handled, udp_c6_ps, stats.udp6_announces_handled, udp_a6_ps, stats.udp6_scrapes_handled, udp_s6_ps,
                                 stats.udp6_invalid_request, stats.udp6_bad_request,
-                                stats.udp_queue_len
+                                stats.udp_queue_len, stats.udp_queue_dropped
                             );
 
                             if tracker_spawn_stats.config.tracker_config.cluster != ClusterMode::standalone {

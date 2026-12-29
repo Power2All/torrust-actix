@@ -156,7 +156,7 @@ impl UdpServer {
 
     /// Runs the UDP receive/parse/respond loops until the shutdown watch channel fires.
     pub async fn start(&self, mut rx: tokio::sync::watch::Receiver<bool>) {
-        let parse_pool = Arc::new(ParsePool::new(self.parse_queue_size, self.worker_threads));
+        let parse_pool = Arc::new(ParsePool::new(self.parse_queue_size, self.worker_threads, self.tracker.stats.clone()));
         parse_pool.start_thread(self.worker_threads, self.tracker.clone(), rx.clone(), self.use_payload_ip, self.simple_proxy_protocol, self.proxy_addrs.clone()).await;
         let payload = parse_pool.payload.clone();
         let tracker_queue = self.tracker.clone();
@@ -264,9 +264,7 @@ impl UdpServer {
                             data: SmallVec::from_slice(&data[..valid_bytes]),
                             reply: UdpReply::Socket(socket.clone()),
                         };
-                        if parse_pool.payload.push(packet).is_err() {
-                            debug!("Parse pool queue full, dropping packet");
-                        }
+                        parse_pool.push(packet);
                         parse_pool.notify.notify_one();
                     }
                 }
@@ -310,9 +308,7 @@ impl UdpServer {
                                             data: SmallVec::from_slice(buf),
                                             reply: UdpReply::Socket(socket.clone()),
                                         };
-                                        if parse_pool.payload.push(packet).is_err() {
-                                            debug!("Parse pool queue full, dropping packet");
-                                        }
+                                        parse_pool.push(packet);
                                     }
                                 }
                                 if count > 0 {

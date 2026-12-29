@@ -50,6 +50,7 @@ pub fn api_service_prom_text(prometheus_id: &str, stats: &Stats) -> String
         ("blacklist_updates", stats.blacklist_updates),
         ("keys", stats.keys),
         ("keys_updates", stats.keys_updates),
+        ("udp_queue_len", stats.udp_queue_len),
     ]);
     group("counter", "counter metrics", &[
         ("tcp4_not_found", stats.tcp4_not_found),
@@ -80,6 +81,7 @@ pub fn api_service_prom_text(prometheus_id: &str, stats: &Stats) -> String
         ("udp6_connections_handled", stats.udp6_connections_handled),
         ("udp6_announces_handled", stats.udp6_announces_handled),
         ("udp6_scrapes_handled", stats.udp6_scrapes_handled),
+        ("udp_queue_dropped", stats.udp_queue_dropped),
     ]);
     group("counter", "WebSocket counter metrics", &[
         ("ws_connections_active", stats.ws_connections_active),

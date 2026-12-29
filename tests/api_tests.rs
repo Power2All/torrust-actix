@@ -273,11 +273,13 @@ async fn test_parse_hex_id_status_strings() {
 async fn test_api_prom_text_layout() {
     let tracker = common::create_test_tracker().await;
     let text = torrust_actix::api::api_stats::api_service_prom_text("torrust", &tracker.get_stats());
-    // 44 metrics in 6 groups, each group opened by a `# HELP` / `# TYPE` pair.
-    assert_eq!(text.lines().count(), 44 + 2 * 6);
+    // 46 metrics in 6 groups, each group opened by a `# HELP` / `# TYPE` pair.
+    assert_eq!(text.lines().count(), 46 + 2 * 6);
     assert_eq!(text.lines().filter(|line| line.starts_with("# HELP ")).count(), 6);
     assert!(text.starts_with("# HELP torrust_gauge torrust gauge metrics\n# TYPE torrust_gauge gauge\ntorrust_gauge{metric=\"torrents\"} "));
     assert!(text.contains("\ntorrust_counter{metric=\"udp4_bad_request\"} "));
+    assert!(text.contains("\ntorrust_gauge{metric=\"udp_queue_len\"} "));
+    assert!(text.contains("\ntorrust_counter{metric=\"udp_queue_dropped\"} "));
     assert!(text.contains("# HELP torrust_counter torrust WebSocket counter metrics\n# TYPE torrust_counter counter\ntorrust_counter{metric=\"ws_connections_active\"} "));
     assert!(text.ends_with("\n"));
 }

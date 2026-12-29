@@ -289,9 +289,7 @@ pub fn run(
                                 data: SmallVec::from_slice(&ctx.recv_data.bytes[data_off..data_off + len]),
                                 reply: UdpReply::Rio(sender.clone()),
                             };
-                            if parse_pool.payload.push(packet).is_err() {
-                                debug!("[UDP RIO] parse pool queue full, dropping packet");
-                            }
+                            parse_pool.push(packet);
                         }
                     }
                     if !unsafe { post_receive(&ctx, slot) } {

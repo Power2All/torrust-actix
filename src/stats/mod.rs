@@ -80,6 +80,10 @@ macro_rules! stats_counters {
             udp6_scrapes_handled: Udp6ScrapesHandled,
             /// Current length of the UDP packet processing queue.
             udp_queue_len: UdpQueueLen,
+            /// UDP packets dropped because the processing queue was full (`parse_queue_size`).
+            /// Drops in the kernel, before the tracker reads a packet, show as `RcvbufErrors` in
+            /// `/proc/net/snmp` instead.
+            udp_queue_dropped: UdpQueueDropped,
             /// Number of active WebSocket cluster connections.
             ws_connections_active: WsConnectionsActive,
             /// Cumulative WebSocket messages sent to peer nodes.

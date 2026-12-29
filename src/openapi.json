@@ -314,6 +314,12 @@
                       "format": "int64",
                       "example": 0
                     },
+                    "udp_queue_dropped": {
+                      "type": "integer",
+                      "format": "int64",
+                      "description": "UDP packets dropped because the processing queue (parse_queue_size) was full",
+                      "example": 0
+                    },
                     "ws_connections_active": {
                       "type": "integer",
                       "format": "int64",
