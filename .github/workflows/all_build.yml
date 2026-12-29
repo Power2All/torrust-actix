@@ -12,8 +12,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # Pinned and checksum-verified below, since it rewrites the release binaries.
-  UPX_VERSION: "5.2.1"
 
 jobs:
   get_version:
@@ -50,9 +48,6 @@ jobs:
             binary_ext: .bin
             binary_name: linux
             strip_command: strip
-            upx_base_url: https://github.com/upx/upx/releases/download
-            upx_file: amd64_linux.tar.xz
-            upx_sha256: 402162aad30af47e60dbd767fb2e64ca394ace9727ba1f40283641f1d1b91657
           - os: macos-latest
             binary_ext: .bin
             binary_name: macos
@@ -61,9 +56,6 @@ jobs:
             binary_ext: .exe
             binary_name: windows
             strip_command: strip
-            upx_base_url: https://github.com/upx/upx/releases/download
-            upx_file: win64.zip
-            upx_sha256: eabc6792a347d45e945be7748423e7868fd01b0d2bcaa2f4b1031fd71ff69bda
 
     steps:
       - name: Checkout code
@@ -89,60 +81,6 @@ jobs:
             "${{ matrix.strip_command }}" target/release/torrust-actix.exe
           else
             "${{ matrix.strip_command }}" target/release/torrust-actix
-          fi
-
-      - name: Download and install UPX (Linux/Windows)
-        if: matrix.upx_base_url != ''
-        shell: bash
-        env:
-          UPX_BASE_URL: ${{ matrix.upx_base_url }}
-          UPX_FILE: ${{ matrix.upx_file }}
-          UPX_SHA256: ${{ matrix.upx_sha256 }}
-        run: |
-          UPX_URL="$UPX_BASE_URL/v$UPX_VERSION/upx-$UPX_VERSION-$UPX_FILE"
-          echo "Downloading UPX from: $UPX_URL"
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            mkdir -p upx-temp
-            cd upx-temp
-            curl -fL "$UPX_URL" -o upx.zip
-            echo "$UPX_SHA256  upx.zip" | sha256sum -c -
-            unzip upx.zip
-            cp upx-*/upx.exe ../upx.exe
-            cd ..
-            rm -rf upx-temp
-          else
-            cd /tmp
-            curl -fL "$UPX_URL" -o upx.tar.xz
-            echo "$UPX_SHA256  upx.tar.xz" | sha256sum -c -
-            tar xf upx.tar.xz
-            UPX_DIR="upx-$UPX_VERSION-${UPX_FILE%%.*}"
-            cd "$UPX_DIR"
-            chmod +x upx
-            pwd >> "$GITHUB_PATH"
-          fi
-
-      - name: Build UPX from source (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          cd /tmp
-          git clone --recursive https://github.com/upx/upx.git
-          cd upx
-          # The commit behind tag v$UPX_VERSION: a tag can be moved, a commit cannot.
-          git -c advice.detachedHead=false checkout b4bdabf638ab6e3715a292182a9c613a4716d7c5
-          git submodule update --init --recursive
-          make all
-          chmod +x build/release/upx
-          echo "/tmp/upx/build/release" >> "$GITHUB_PATH"
-
-      - name: Compress binary with UPX
-        shell: bash
-        run: |
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            ./upx.exe --best --lzma target/release/torrust-actix.exe
-          elif [ "${{ runner.os }}" = "macOS" ]; then
-            upx --best --lzma --force-macos target/release/torrust-actix
-          else
-            upx --best --lzma target/release/torrust-actix
           fi
 
       - name: Rename binary with version
