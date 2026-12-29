@@ -283,3 +283,41 @@ async fn test_api_prom_text_layout() {
     assert!(text.contains("# HELP torrust_counter torrust WebSocket counter metrics\n# TYPE torrust_counter counter\ntorrust_counter{metric=\"ws_connections_active\"} "));
     assert!(text.ends_with("\n"));
 }
+
+#[actix_web::test]
+async fn test_certificate_reload_reads_the_body_after_the_token() {
+    use torrust_actix::api::api_certificate::api_service_certificate_reload;
+    let tracker = common::create_test_tracker().await;
+    let service_data = Arc::new(ApiServiceData {
+        torrent_tracker: tracker.clone(),
+        api_trackers_config: common::create_test_api_config(),
+    });
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(service_data))
+            .route("/api/certificate/reload", web::post().to(api_service_certificate_reload)),
+    ).await;
+    let call = |token: String, body: &'static str| {
+        let req = test::TestRequest::post()
+            .uri(&format!("/api/certificate/reload?token={token}"))
+            .peer_addr("127.0.0.1:0".parse().unwrap())
+            .insert_header(("content-type", "application/json"))
+            .set_payload(body)
+            .to_request();
+        test::call_service(&app, req)
+    };
+    let status = |body: actix_web::web::Bytes| serde_json::from_slice::<serde_json::Value>(&body).unwrap()["status"].as_str().unwrap().to_string();
+    let key = tracker.config.tracker_config.api_key.clone();
+
+    let resp = call("wrong".to_string(), r#"{"server_type": "http"}"#).await;
+    assert_eq!(status(test::read_body(resp).await), "invalid token");
+    // A malformed filter used to be dropped, reloading every certificate.
+    let resp = call(key.clone(), "{not json").await;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(status(test::read_body(resp).await), "bad json body");
+    for body in ["", r#"{"server_type": "http"}"#] {
+        let resp = call(key.clone(), body).await;
+        assert_eq!(resp.status(), 200, "body {body:?}");
+        assert_eq!(status(test::read_body(resp).await), "no_certificates");
+    }
+}

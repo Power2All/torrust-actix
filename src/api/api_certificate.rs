@@ -1,4 +1,7 @@
-use crate::api::api::api_guard;
+use crate::api::api::{
+    api_guard,
+    api_json_body
+};
 use crate::api::structs::certificate_reload_error::CertificateReloadError;
 use crate::api::structs::certificate_reload_request::CertificateReloadRequest;
 use crate::api::structs::certificate_reload_result::CertificateReloadResult;
@@ -17,13 +20,18 @@ use std::sync::Arc;
 
 /// `POST /api/certificate/reload` — reloads TLS certificates from disk without restarting
 /// the tracker. An optional JSON body filters by `server_type` and/or `bind_address`;
-/// without a body every loaded certificate is reloaded.
+/// without a body every loaded certificate is reloaded. The body is read after the token check,
+/// and one that is not valid JSON is refused rather than taken as "reload everything".
 pub async fn api_service_certificate_reload(
     request: HttpRequest,
     data: Data<Arc<ApiServiceData>>,
-    body: Option<web::Json<CertificateReloadRequest>>,
+    payload: web::Payload,
 ) -> HttpResponse {
     if let Some(response) = api_guard(&request, &data).await { return response; }
+    let body = match api_json_body::<Option<CertificateReloadRequest>>(payload).await {
+        Ok(body) => body,
+        Err(response) => return *response,
+    };
     let certificate_store = &data.torrent_tracker.certificate_store;
     let (server_type_filter, bind_address_filter) = match body {
         Some(req) => (req.server_type.clone(), req.bind_address.clone()),

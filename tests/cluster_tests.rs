@@ -118,7 +118,7 @@ fn test_a_slave_forwards_udp_and_http_to_its_master_concurrently() {
         udp.bind_address = slave_udp.to_string();
         udp.worker_threads = 2;
         udp.simple_proxy_protocol = true;
-        udp.proxy_addresses = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        udp.proxy_addresses = vec![IpAddr::V4(Ipv4Addr::LOCALHOST).into()];
     }));
     let master = Arc::new(runtime.block_on(TorrentTracker::new(master_config.clone(), false)));
     let slave = Arc::new(runtime.block_on(TorrentTracker::new(slave_config.clone(), false)));

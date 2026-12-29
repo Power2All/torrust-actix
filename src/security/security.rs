@@ -7,6 +7,9 @@ pub const MIN_API_KEY_LENGTH: usize = 32;
 pub const MAX_SCRAPE_TORRENTS: usize = 100;
 pub const MAX_OFFER_ID_LENGTH: usize = 128;
 pub const MAX_QUERY_STRING_LENGTH: usize = 8192;
+/// The API key the repository's config.toml shipped with: public, so as good as no key, though it
+/// passes [`validate_api_key_strength`]. The tracker refuses to start with it.
+pub const PUBLISHED_API_KEY: &str = "MyV3ryImportantSuperDuperApiKey1234";
 
 /// Generates an API key from 32 cryptographically secure random bytes, encoded as a
 /// 64-character lowercase hex string.

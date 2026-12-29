@@ -361,6 +361,7 @@ pub async fn api_clear_table(request: &HttpRequest, data: &Data<Arc<ApiServiceDa
 /// # Errors
 ///
 /// Returns `400 {"status": ...}` with `chunk error`, `chunk size exceeded` or `bad json body`.
+/// An empty body reads as JSON `null`: `None` for an `Option`, `bad json body` for anything else.
 pub async fn api_json_body<T: DeserializeOwned>(mut payload: web::Payload) -> Result<T, Box<HttpResponse>>
 {
     let bad = |status: &str| Box::new(HttpResponse::BadRequest().content_type(ContentType::json()).json(json!({"status": status})));
@@ -372,7 +373,7 @@ pub async fn api_json_body<T: DeserializeOwned>(mut payload: web::Payload) -> Re
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).map_err(|_| bad("bad json body"))
+    serde_json::from_slice(if body.is_empty() { b"null" } else { &body }).map_err(|_| bad("bad json body"))
 }
 
 /// Parses a 40-character hex id ([`InfoHash`](crate::tracker::structs::info_hash::InfoHash) or [`UserId`](crate::tracker::structs::user_id::UserId))

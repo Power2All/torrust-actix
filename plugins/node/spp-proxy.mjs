@@ -107,7 +107,12 @@ export function run(listen, tracker) {
             console.error('reply without an SPP header: is simple_proxy_protocol on?');
             return;
         }
-        downstream.send(reply.payload, reply.port, reply.address);
+        try {
+            downstream.send(reply.payload, reply.port, reply.address);
+        } catch (e) {
+            // Thrown, not emitted, for a port it refuses (0: a client that sent from port 0).
+            console.error('client socket:', e.message);
+        }
     });
     upstream.connect(trackerPort, trackerHost, () => {
         setBuffers(upstream);

@@ -4014,6 +4014,23 @@
           }
         },
         "responses": {
+          "400": {
+            "description": "The body is not valid JSON, or could not be read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": ["bad json body", "chunk error", "chunk size exceeded"],
+                      "example": "bad json body"
+                    }
+                  }
+                }
+              }
+            }
+          },
           "200": {
             "description": "Certificate reload completed (may be partial or full success)",
             "content": {

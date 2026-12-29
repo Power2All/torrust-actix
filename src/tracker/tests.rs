@@ -218,6 +218,24 @@ mod tracker_tests {
     }
 
     #[tokio::test]
+    async fn user_totals_stop_at_what_the_database_stores() {
+        // A total above i64::MAX fails every later PostgreSQL save and, written to SQLite as a
+        // float, stopped the tracker from loading its users at boot.
+        let tracker = tracker_with(0, false).await;
+        let user_id = add_test_user(&tracker);
+        for _ in 0..2 {
+            tracker.handle_announce(&announce(hash(1), PeerId([1u8; 20]), AnnounceEvent::Started, 100), Some(user_id)).await.unwrap();
+            let mut stopped = announce(hash(1), PeerId([1u8; 20]), AnnounceEvent::Stopped, 100);
+            stopped.uploaded = u64::MAX;
+            stopped.downloaded = u64::MAX / 2 + 7;
+            tracker.handle_announce(&stopped, Some(user_id)).await.unwrap();
+        }
+        let user = tracker.get_user(user_id).unwrap();
+        assert_eq!(user.uploaded, i64::MAX as u64);
+        assert_eq!(user.downloaded, i64::MAX as u64);
+    }
+
+    #[tokio::test]
     async fn max_torrents_zero_is_unlimited() {
         let tracker = tracker(0).await;
         for i in 0..16u8 {

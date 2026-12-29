@@ -17,6 +17,7 @@ use crate::config::structs::udp_trackers_config::UdpTrackersConfig;
 use crate::database::enums::database_drivers::DatabaseDrivers;
 use crate::security::security::{
     generate_secure_api_key,
+    PUBLISHED_API_KEY,
     validate_api_key_strength
 };
 use clap::ValueEnum;
@@ -424,6 +425,10 @@ impl Configuration {
     ///
     /// Panics with a descriptive message on the first invalid value; called once at startup.
     pub fn validate(config: Configuration) {
+        assert!(
+            config.tracker_config.api_key != PUBLISHED_API_KEY,
+            "[VALIDATE CONFIG] api_key is the sample key from the torrust-actix repository, which anyone can read. Set your own (for example: head -c 32 /dev/urandom | base64), in the config or in TRACKER__API_KEY."
+        );
         if validate_api_key_strength(&config.tracker_config.api_key) {
             println!("[VALIDATE] API key strength: OK");
         } else {
@@ -508,9 +513,13 @@ impl Configuration {
                 // `ArrayQueue::new(0)` panics, and a queue shallower than one receive batch
                 // drops packets the backend has already read off the socket.
                 assert!(udp_server.parse_queue_size >= 1024, "[VALIDATE CONFIG] udp_server[{index}] parse_queue_size must be >= 1024");
-                if udp_server.simple_proxy_protocol && udp_server.proxy_addresses.is_empty() {
-                    eprintln!("[SECURITY WARNING] udp_server[{index}] simple_proxy_protocol=true with an empty proxy_addresses list: the SPP header is trusted from any sender, so anyone can choose the client address the tracker records. Set proxy_addresses to your load balancer addresses.");
-                }
+                // Trusting the header from anyone lets a sender name any client address, which
+                // also gets past the connection-ID check that stops the tracker reflecting
+                // replies at a forged source.
+                assert!(
+                    !udp_server.simple_proxy_protocol || !udp_server.proxy_addresses.is_empty(),
+                    "[VALIDATE CONFIG] udp_server[{index}] simple_proxy_protocol=true needs proxy_addresses: the addresses or CIDR ranges of your proxy (behind Cloudflare, the ranges at https://www.cloudflare.com/ips/)"
+                );
                 if udp_server.use_payload_ip && udp_server.proxy_addresses.is_empty() {
                     eprintln!("[SECURITY WARNING] udp_server[{index}] use_payload_ip=true with an empty proxy_addresses list: the announce IP field is honoured from any sender, so a client can have its peer entry point at a third party. Set proxy_addresses to your load balancer addresses.");
                 }
@@ -787,7 +796,7 @@ impl Configuration {
         remarks.insert(("database_structure.users", "column_active"), "# Optional: defaults to \"active\"");
         remarks.insert(("http_server", "trusted_proxy_ips"), "# Optional: defaults to [] -- source IPs allowed to set real_ip; empty trusts any sender, which allows IP spoofing");
         remarks.insert(("api_server", "trusted_proxy_ips"), "# Optional: defaults to [] -- source IPs allowed to set real_ip; empty trusts any sender, which allows IP spoofing");
-        remarks.insert(("udp_server", "proxy_addresses"), "# Optional: defaults to [] -- source IPs allowed to send a Simple Proxy Protocol header; empty trusts any sender");
+        remarks.insert(("udp_server", "proxy_addresses"), "# Optional: defaults to [] -- source addresses or CIDR ranges allowed to send a Simple Proxy Protocol header; required with simple_proxy_protocol");
         remarks.insert(("udp_server", "parse_queue_size"), "# Optional: defaults to 16384 -- slots between the receive threads and the workers with io_uring, RIO or in cluster slave mode, preallocated at 312 bytes each (~5 MB)");
         let mut section_remarks: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
         section_remarks.insert("sentry_config", "# Optional section: the entire [sentry_config] block can be omitted (defaults to disabled)");

@@ -630,3 +630,36 @@ fn receive_method_auto_still_parses_as_recvmmsg() {
     use torrust_actix::config::enums::udp_receive_method::UdpReceiveMethod;
     assert_eq!(serde_json::from_str::<UdpReceiveMethod>("\"auto\"").unwrap(), UdpReceiveMethod::recvmmsg);
 }
+
+#[test]
+#[should_panic(expected = "simple_proxy_protocol=true needs proxy_addresses")]
+fn test_validate_refuses_spp_without_proxy_addresses() {
+    // An empty list trusted the header from anyone, which made the tracker a reflector.
+    let config = common::build_test_config(|c| {
+        c.udp_server[0].simple_proxy_protocol = true;
+        c.udp_server[0].proxy_addresses.clear();
+    });
+    Configuration::validate(config);
+}
+
+#[test]
+#[should_panic(expected = "api_key is the sample key")]
+fn test_validate_refuses_the_published_api_key() {
+    let config = common::build_test_config(|c| {
+        c.tracker_config.api_key = torrust_actix::security::security::PUBLISHED_API_KEY.to_string();
+    });
+    Configuration::validate(config);
+}
+
+#[test]
+fn test_validate_accepts_spp_with_proxy_ranges() {
+    let config = common::build_test_config(|c| {
+        c.udp_server[0].simple_proxy_protocol = true;
+        c.udp_server[0].proxy_addresses = vec!["173.245.48.0/20".parse().unwrap(), "127.0.0.1".parse().unwrap()];
+    });
+    let text = toml::to_string(&config).unwrap();
+    assert!(text.contains(r#"proxy_addresses = ["173.245.48.0/20", "127.0.0.1"]"#), "{text}");
+    let reparsed: Configuration = toml::from_str(&text).unwrap();
+    assert_eq!(reparsed.udp_server[0].proxy_addresses, config.udp_server[0].proxy_addresses);
+    Configuration::validate(config);
+}

@@ -18,7 +18,7 @@ fn test_udp_connect_request_parsing() {
     packet.extend_from_slice(&0u32.to_be_bytes());
     packet.extend_from_slice(&12345u32.to_be_bytes());
     let result = Request::from_bytes(&packet, 74);
-    assert!(result.is_ok(), "Should parse valid connect request");
+    assert!(result.is_some(), "Should parse valid connect request");
     match result.unwrap() {
         Request::Connect(connect_req) => {
             assert_eq!(connect_req.transaction_id.0, 12345, "Transaction ID should match");
@@ -31,7 +31,7 @@ fn test_udp_connect_request_parsing() {
 fn test_udp_malformed_packet() {
     let packet = vec![1, 2, 3];
     let result = Request::from_bytes(&packet, 74);
-    assert!(result.is_err(), "Should fail on malformed packet");
+    assert!(result.is_none(), "Should fail on malformed packet");
 }
 
 #[test]
@@ -59,7 +59,7 @@ fn test_udp_zero_copy_optimization() {
     packet.extend_from_slice(&0u32.to_be_bytes());
     packet.extend_from_slice(&12345u32.to_be_bytes());
     let result = Request::from_bytes(&packet[..], 74);
-    assert!(result.is_ok(), "Should parse from slice without Vec allocation");
+    assert!(result.is_some(), "Should parse from slice without Vec allocation");
 }
 
 #[tokio::test]
@@ -79,7 +79,7 @@ async fn test_udp_announce_request_parsing() {
     packet.extend_from_slice(&(-1i32).to_be_bytes());
     packet.extend_from_slice(&6881u16.to_be_bytes());
     let result = Request::from_bytes(&packet, 74);
-    assert!(result.is_ok(), "Should parse valid announce request");
+    assert!(result.is_some(), "Should parse valid announce request");
     match result.unwrap() {
         Request::Announce(announce_req) => {
             assert_eq!(announce_req.transaction_id.0, 54321);
@@ -97,7 +97,7 @@ async fn test_udp_scrape_request_parsing() {
     packet.extend_from_slice(&99999u32.to_be_bytes());
     packet.extend_from_slice(&[0u8; 20]);
     let result = Request::from_bytes(&packet, 74);
-    assert!(result.is_ok(), "Should parse valid scrape request");
+    assert!(result.is_some(), "Should parse valid scrape request");
     match result.unwrap() {
         Request::Scrape(scrape_req) => {
             assert_eq!(scrape_req.transaction_id.0, 99999);
@@ -117,7 +117,7 @@ async fn test_udp_packet_size_limits() {
         packet.extend_from_slice(&[0u8; 20]);
     }
     let result = Request::from_bytes(&packet, 74);
-    assert!(result.is_ok(), "Should handle excessive scrape requests gracefully");
+    assert!(result.is_some(), "Should handle excessive scrape requests gracefully");
 }
 
 #[test]
@@ -211,7 +211,7 @@ fn build_announce_packet(connection_id: i64, path: Option<&[u8]>) -> Vec<u8> {
 #[test]
 fn test_udp_announce_url_data_option() {
     let path_of = |packet: &[u8]| match Request::from_bytes(packet, 74) {
-        Ok(Request::Announce(announce)) => announce.path,
+        Some(Request::Announce(announce)) => announce.path,
         other => panic!("expected an announce, got {other:?}"),
     };
     assert_eq!(path_of(&build_announce_packet(0, None)), "");
@@ -254,6 +254,35 @@ async fn test_udp_announce_requires_valid_connection_id() {
     let valid = build_announce_packet(issued.0, None);
     let response = UdpServer::handle_packet(addr, &valid, &tracker, false).await.unwrap();
     assert!(matches!(response, Response::AnnounceIpv4(_)), "issued connection id must be accepted, got {response:?}");
+}
+
+#[tokio::test]
+async fn test_udp_invalid_requests_get_no_answer() {
+    // An answer to an invalid datagram went to an unverified source, and the tracker's own
+    // "bad request" reply is itself an invalid datagram: two trackers, or a tracker and the UDP
+    // proxy in front of it, could be set answering each other for ever with one forged packet.
+    use torrust_actix::tracker::structs::torrent_tracker::TorrentTracker;
+    use torrust_actix::udp::structs::udp_server::UdpServer;
+
+    let config = Arc::new(common::build_test_config(|_| {}));
+    let tracker = Arc::new(TorrentTracker::new(config, false).await);
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 12)), 6881);
+    let issued = UdpServer::get_connection_id(&addr).await.0;
+
+    let refused = UdpServer::handle_packet(addr, &build_announce_packet(0x0123_4567_89ab_cdef, None), &tracker, false).await.unwrap();
+    let error_reply = refused.write_to_vec().unwrap();
+    let mut unknown_action = issued.to_be_bytes().to_vec();
+    unknown_action.extend_from_slice(&[0, 0, 0, 9, 0, 0, 0, 1]);
+    let short_announce = build_announce_packet(issued, None)[..60].to_vec();
+    let mut empty_scrape = issued.to_be_bytes().to_vec();
+    empty_scrape.extend_from_slice(&[0, 0, 0, 2, 0, 0, 0, 1]);
+    for (what, packet) in [("its own error reply", error_reply), ("an unknown action", unknown_action), ("a short announce", short_announce), ("a scrape without hashes", empty_scrape)] {
+        assert!(UdpServer::handle_packet(addr, &packet, &tracker, false).await.is_none(), "{what} was answered");
+    }
+    // A valid request still is.
+    let mut connect = PROTOCOL_IDENTIFIER.to_be_bytes().to_vec();
+    connect.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+    assert!(UdpServer::handle_packet(addr, &connect, &tracker, false).await.is_some());
 }
 
 #[tokio::test]
@@ -359,14 +388,12 @@ async fn test_udp_replies_only_where_a_reply_belongs() {
     let tracker = common::create_test_tracker().await;
     // Too short to carry a transaction id: no reply, rather than 19 bytes to a forged source.
     assert!(UdpServer::handle_packet(addr, &[0u8], &tracker, false).await.is_none());
-    // An unknown action still names its transaction, so the client gets its error.
+    // Nor to an unknown action, though it names its transaction: see
+    // test_udp_invalid_requests_get_no_answer.
     let mut unknown = 0i64.to_be_bytes().to_vec();
     unknown.extend_from_slice(&99i32.to_be_bytes());
     unknown.extend_from_slice(&4242i32.to_be_bytes());
-    match UdpServer::handle_packet(addr, &unknown, &tracker, false).await {
-        Some(Response::Error(error)) => assert_eq!(error.transaction_id, TransactionId(4242)),
-        other => panic!("expected an error reply, got {other:?}"),
-    }
+    assert!(UdpServer::handle_packet(addr, &unknown, &tracker, false).await.is_none());
 
     // With keys on, a UDP scrape (which cannot carry one) is refused like an unkeyed HTTP scrape.
     let config = Arc::new(common::build_test_config(|config| config.tracker_config.keys_enabled = true));
@@ -523,7 +550,7 @@ fn test_a_standalone_server_answers_cloudflare_spp_with_the_header() {
         udp.bind_address = server_addr.to_string();
         udp.worker_threads = 2;
         udp.simple_proxy_protocol = true;
-        udp.proxy_addresses = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        udp.proxy_addresses = vec![IpAddr::V4(Ipv4Addr::LOCALHOST).into()];
     }));
     let main_runtime = tokio::runtime::Runtime::new().unwrap();
     let udp_runtime = Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap());

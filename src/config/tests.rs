@@ -147,4 +147,40 @@ mod config_tests {
             assert_eq!(CacheEngine::from_str("memcache", false), Ok(CacheEngine::memcache));
         }
     }
+
+    mod ip_range_tests {
+        use crate::config::structs::ip_range::IpRange;
+        use std::net::IpAddr;
+
+        fn ip(text: &str) -> IpAddr {
+            text.parse().unwrap()
+        }
+
+        #[test]
+        fn test_ip_range_contains() {
+            let v4: IpRange = "173.245.48.0/20".parse().unwrap();
+            assert!(v4.contains(ip("173.245.48.0")));
+            assert!(v4.contains(ip("173.245.63.255")));
+            assert!(v4.contains(ip("::ffff:173.245.50.1")), "a dual-stack socket reports IPv4 senders mapped");
+            assert!(!v4.contains(ip("173.245.64.0")));
+            assert!(!v4.contains(ip("2400:cb00::1")));
+            let v6: IpRange = "2400:cb00::/32".parse().unwrap();
+            assert!(v6.contains(ip("2400:cb00:ffff::1")));
+            assert!(!v6.contains(ip("2400:cb01::1")));
+            let single: IpRange = "127.0.0.1".parse().unwrap();
+            assert!(single.contains(ip("127.0.0.1")) && !single.contains(ip("127.0.0.2")));
+            let everything: IpRange = "0.0.0.0/0".parse().unwrap();
+            assert!(everything.contains(ip("198.51.100.1")));
+        }
+
+        #[test]
+        fn test_ip_range_text() {
+            for text in ["127.0.0.1", "10.0.0.0/8", "::1", "2400:cb00::/32", "0.0.0.0/0"] {
+                assert_eq!(text.parse::<IpRange>().unwrap().to_string(), text);
+            }
+            for bad in ["", "10.0.0.0/33", "::/129", "10.0.0.0/", "10.0.0/8", "example.com"] {
+                assert!(bad.parse::<IpRange>().is_err(), "{bad:?} must be refused");
+            }
+        }
+    }
 }

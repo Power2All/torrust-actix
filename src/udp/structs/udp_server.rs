@@ -1,9 +1,7 @@
-use std::net::{
-    IpAddr,
-    SocketAddr
-};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::UdpSocket;
+use crate::config::structs::ip_range::IpRange;
 use crate::tracker::structs::torrent_tracker::TorrentTracker;
 
 #[derive(Debug)]
@@ -20,7 +18,7 @@ pub struct UdpServer {
     pub(crate) simple_proxy_protocol: bool,
     /// Sources permitted to prepend a Simple Proxy Protocol header. Empty means "any",
     /// which is the legacy behaviour.
-    pub(crate) proxy_addrs: Arc<Vec<IpAddr>>,
+    pub(crate) proxy_addrs: Arc<Vec<IpRange>>,
     /// Receive with io_uring threads (Linux, when requested and available).
     pub(crate) use_io_uring: bool,
     /// Each receive loop answers its own packets, with no queue or worker in between. Off for

@@ -21,7 +21,10 @@ use crate::tracker::structs::info_hash_list::InfoHashList;
 use crate::tracker::structs::torrent_entry::TorrentEntry;
 use crate::tracker::structs::torrent_counts::TorrentCounts;
 use crate::tracker::structs::torrent_tracker::TorrentTracker;
-use crate::tracker::structs::user_entry_item::UserEntryItem;
+use crate::tracker::structs::user_entry_item::{
+    MAX_USER_TOTAL,
+    UserEntryItem
+};
 use crate::tracker::structs::user_id::UserId;
 use futures_util::TryStreamExt;
 use log::{
@@ -53,8 +56,13 @@ const LOG_PREFIX: &str = "[SQLite]";
 
 /// Reads an INTEGER column as `u64`, with NULL and negative values read as 0. SQLite stores every
 /// integer as 64-bit, so decoding into anything narrower aborts the boot load once a value outgrows it.
+/// A number above `i64::MAX` written by an older version was stored as a float: it is read as the
+/// largest total kept, rather than failing the load.
 fn get_u64(row: &SqliteRow, column: &str) -> u64 {
-    u64::try_from(row.get::<Option<i64>, _>(column).unwrap_or(0)).unwrap_or(0)
+    match row.try_get::<Option<i64>, _>(column) {
+        Ok(value) => u64::try_from(value.unwrap_or(0)).unwrap_or(0),
+        Err(_) => row.try_get::<Option<f64>, _>(column).ok().flatten().map_or(0, |value| (value as u64).min(MAX_USER_TOTAL)),
+    }
 }
 
 impl DatabaseConnectorSQLite {

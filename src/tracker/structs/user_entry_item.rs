@@ -6,6 +6,11 @@ use serde::{
 };
 use std::collections::BTreeMap;
 
+/// The largest upload or download total kept for a user. The database columns are signed 64-bit
+/// (SQLite has no unsigned type at all: a larger number is stored as a float, which the boot load
+/// cannot read back), so a total stops here rather than at `u64::MAX`.
+pub const MAX_USER_TOTAL: u64 = i64::MAX as u64;
+
 /// Per-user statistics and state stored in the tracker.
 ///
 /// Users are looked up by their [`UserId`] (derived from the per-user announce

@@ -36,7 +36,7 @@ and the `load_module` line stays the same.
        js_import spp from spp.js;
 
        upstream torrust_udp {
-           server 127.0.0.1:6969;
+           server 127.0.0.1:16969;
        }
 
        server {
@@ -54,7 +54,8 @@ and the `load_module` line stays the same.
 
 4. On the tracker's `[[udp_server]]`, set `simple_proxy_protocol = true` and list the address
    NGINX connects from in `proxy_addresses` (see [the overview](../README.md#the-tracker-side)).
-   NGINX and the tracker cannot both listen on the same address and port: move one of them.
+   NGINX takes the public port 6969, so the tracker listens elsewhere: this example sends to
+   `bind_address = "127.0.0.1:16969"`.
 5. `nginx -t && nginx -s reload`.
 
 ## Check it

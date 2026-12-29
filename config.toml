@@ -2,7 +2,7 @@ log_level = "info"
 log_console_interval = 10
 
 [tracker_config]
-api_key = "MyV3ryImportantSuperDuperApiKey1234"
+api_key = ""
 whitelist_enabled = true
 blacklist_enabled = false
 keys_enabled = false
@@ -18,7 +18,7 @@ swagger = true
 prometheus_id = "torrust_actix"
 cluster = "standalone"
 cluster_encoding = "binary"
-cluster_token = "1234"
+cluster_token = ""
 cluster_bind_address = "0.0.0.0:8888"
 cluster_master_address = ""
 cluster_keep_alive = 60

@@ -253,4 +253,28 @@ mod udp_tests {
         let unknown: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
         assert_eq!(sockaddr_to_socketaddr(&unknown), None);
     }
+
+    #[test]
+    fn test_spp_header_trusted_only_from_listed_proxies() {
+        use crate::config::structs::ip_range::IpRange;
+        use crate::udp::structs::udp_server::UdpServer;
+        use std::net::SocketAddr;
+        let client = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+        let mut packet = create_spp_header(client, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 51413, 6969);
+        packet.extend_from_slice(b"request");
+        let proxy: SocketAddr = "173.245.48.7:40000".parse().unwrap();
+        let cloudflare: Vec<IpRange> = vec!["173.245.48.0/20".parse().unwrap()];
+
+        let (addr, payload, prefix) = UdpServer::split_spp(proxy, &packet, true, &cloudflare);
+        assert_eq!(addr, SocketAddr::new(client, 51413));
+        assert_eq!(payload, b"request");
+        assert_eq!(prefix, &packet[..SPP_HEADER_SIZE]);
+
+        // From outside the list, and with no list at all, the datagram is the sender's own.
+        let outsider: SocketAddr = "173.245.64.1:40000".parse().unwrap();
+        for (from, list) in [(outsider, cloudflare.as_slice()), (proxy, &[][..])] {
+            let (addr, payload, prefix) = UdpServer::split_spp(from, &packet, true, list);
+            assert_eq!((addr, payload, prefix.len()), (from, &packet[..], 0));
+        }
+    }
 }

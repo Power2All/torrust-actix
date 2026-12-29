@@ -3,7 +3,7 @@ use serde::{
     Deserialize,
     Serialize
 };
-use std::net::IpAddr;
+use crate::config::structs::ip_range::IpRange;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct UdpTrackersConfig {
@@ -18,10 +18,12 @@ pub struct UdpTrackersConfig {
     pub use_payload_ip: bool,
     #[serde(default)]
     pub simple_proxy_protocol: bool,
-    /// Source addresses allowed to prepend a Simple Proxy Protocol header. An empty list trusts
-    /// the header from any sender, letting anyone choose the client address the tracker records.
+    /// Source addresses or CIDR ranges allowed to prepend a Simple Proxy Protocol header. The
+    /// header is unauthenticated, so it is honoured from nowhere else; with
+    /// `simple_proxy_protocol` on, the list must not be empty. It also limits `use_payload_ip`,
+    /// where an empty list still trusts any sender.
     #[serde(default)]
-    pub proxy_addresses: Vec<IpAddr>,
+    pub proxy_addresses: Vec<IpRange>,
     #[serde(default)]
     pub receive_method: UdpReceiveMethod,
     /// Slots in the queue between the receive backend and the parse workers.

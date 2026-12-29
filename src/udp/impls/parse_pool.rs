@@ -43,7 +43,7 @@ impl ParsePool {
 
     /// Spawns `threads` async workers on the current runtime that drain the packet queue, run the
     /// UDP request pipeline and send replies, until the shutdown watch channel fires.
-    pub async fn start_thread(&self, threads: usize, tracker: Arc<TorrentTracker>, shutdown_handler: tokio::sync::watch::Receiver<bool>, use_payload_ip: bool, simple_proxy_protocol: bool, proxy_addrs: Arc<Vec<std::net::IpAddr>>) {
+    pub async fn start_thread(&self, threads: usize, tracker: Arc<TorrentTracker>, shutdown_handler: tokio::sync::watch::Receiver<bool>, use_payload_ip: bool, simple_proxy_protocol: bool, proxy_addrs: Arc<Vec<crate::config::structs::ip_range::IpRange>>) {
         let is_slave_mode = tracker.config.tracker_config.cluster == ClusterMode::slave;
         for i in 0..threads {
             let payload = self.payload.clone();

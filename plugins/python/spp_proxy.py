@@ -88,10 +88,10 @@ def run(listen, tracker):
     threading.Thread(target=replies, daemon=True).start()
     print(f"SPP proxy: {listen[0]}:{listen[1]} -> {tracker[0]}:{tracker[1]}", file=sys.stderr)
     while True:
-        data, client = downstream.recvfrom(65535)
         try:
+            data, client = downstream.recvfrom(65535)
             upstream.send(header(client, proxy) + data)
-        except OSError:
+        except OSError:  # on Windows, recvfrom reports an earlier reply to a closed client port
             pass
 
 

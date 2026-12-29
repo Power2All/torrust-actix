@@ -7,7 +7,10 @@ use crate::api::api::{
 use crate::api::structs::api_service_data::ApiServiceData;
 use crate::common::common::hash_id;
 use crate::tracker::enums::updates_action::UpdatesAction;
-use crate::tracker::structs::user_entry_item::UserEntryItem;
+use crate::tracker::structs::user_entry_item::{
+    MAX_USER_TOTAL,
+    UserEntryItem
+};
 use crate::tracker::structs::user_id::UserId;
 use actix_web::http::header::ContentType;
 use actix_web::http::StatusCode;
@@ -91,8 +94,8 @@ fn build_user(id: &str, key: UserId, stats: (u64, u64, u64, u64, u8), id_uuid: b
         key,
         user_id,
         user_uuid,
-        uploaded,
-        downloaded,
+        uploaded: uploaded.min(MAX_USER_TOTAL),
+        downloaded: downloaded.min(MAX_USER_TOTAL),
         completed,
         updated,
         active,

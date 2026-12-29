@@ -74,8 +74,9 @@ On the `[[udp_server]]` the proxy sends to:
 
 ```toml
 simple_proxy_protocol = true
-# The addresses the proxy connects to the tracker from. Only these may send the header: it is
-# not authenticated, so anyone else could choose the address the tracker records.
+# The addresses or CIDR ranges the proxy connects to the tracker from. Only these may send the
+# header: it is not authenticated. Required with simple_proxy_protocol: the tracker refuses to
+# start with an empty list. Behind Cloudflare, list https://www.cloudflare.com/ips/.
 proxy_addresses = ["127.0.0.1"]
 ```
 

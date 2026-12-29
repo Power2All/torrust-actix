@@ -17,6 +17,7 @@ use crate::tracker::structs::announce_entry::AnnounceEntry;
 use crate::tracker::structs::torrent_peer::TorrentPeer;
 use crate::tracker::structs::torrent_tracker::TorrentTracker;
 use crate::tracker::structs::torrent_counts::TorrentCounts;
+use crate::tracker::structs::user_entry_item::MAX_USER_TOTAL;
 use crate::tracker::structs::user_id::UserId;
 use log::debug;
 use std::collections::BTreeMap;
@@ -270,11 +271,11 @@ impl TorrentTracker {
                     let timestamp = crate::common::common::current_time();
                     data.update_user_on_announce(user_id, users_need_update, |user| {
                         // Both values are whatever the client claims, so they saturate
-                        // rather than wrap: the release profile turns overflow checks
-                        // off, and a peer reporting u64::MAX would otherwise roll the
-                        // running total back over zero.
-                        user.uploaded = user.uploaded.saturating_add(announce_query.uploaded);
-                        user.downloaded = user.downloaded.saturating_add(announce_query.downloaded);
+                        // rather than wrap, and stop at what the database can store: a
+                        // larger total would fail every later save (PostgreSQL) or stop
+                        // the tracker from loading its users at boot (SQLite).
+                        user.uploaded = user.uploaded.saturating_add(announce_query.uploaded).min(MAX_USER_TOTAL);
+                        user.downloaded = user.downloaded.saturating_add(announce_query.downloaded).min(MAX_USER_TOTAL);
                         user.updated = timestamp;
                         user.torrents_active.remove(&announce_query.info_hash);
                     });

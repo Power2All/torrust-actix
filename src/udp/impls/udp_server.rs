@@ -1,5 +1,6 @@
 use crate::config::enums::cluster_mode::ClusterMode;
 use crate::config::enums::udp_receive_method::UdpReceiveMethod;
+use crate::config::structs::ip_range::IpRange;
 use crate::config::structs::udp_trackers_config::UdpTrackersConfig;
 use crate::stats::enums::stats_event::StatsEvent;
 use crate::tracker::structs::announce_query_request::AnnounceQueryRequest;
@@ -8,7 +9,6 @@ use crate::tracker::structs::peer_id::PeerId;
 use crate::tracker::structs::torrent_tracker::TorrentTracker;
 use crate::tracker::structs::user_id::UserId;
 use crate::udp::enums::request::Request;
-use crate::udp::enums::request_parse_error::RequestParseError;
 use crate::udp::enums::response::Response;
 use crate::udp::enums::server_error::ServerError;
 use crate::udp::enums::simple_proxy_protocol::SppParseResult;
@@ -404,7 +404,7 @@ impl UdpServer {
     /// Only for requests answered from memory: `answer` never waits on I/O, so a loop is never
     /// held up for longer than it takes to compute.
     #[cfg(target_os = "linux")]
-    async fn answer_loop(socket: Arc<UdpSocket>, tracker: Arc<TorrentTracker>, mut rx: tokio::sync::watch::Receiver<bool>, use_payload_ip: bool, simple_proxy_protocol: bool, proxy_addrs: Arc<Vec<IpAddr>>) {
+    async fn answer_loop(socket: Arc<UdpSocket>, tracker: Arc<TorrentTracker>, mut rx: tokio::sync::watch::Receiver<bool>, use_payload_ip: bool, simple_proxy_protocol: bool, proxy_addrs: Arc<Vec<IpRange>>) {
         use crate::udp::impls::batch_recv::{RecvBatch, BATCH};
         use crate::udp::impls::batch_send::SendBatch;
         use std::os::unix::io::AsRawFd;
@@ -459,7 +459,7 @@ impl UdpServer {
     /// Receives on `socket` and answers every request itself, until the shutdown watch channel
     /// fires. One datagram a call: no `recvmmsg` outside Linux.
     #[cfg(not(target_os = "linux"))]
-    async fn answer_loop(socket: Arc<UdpSocket>, tracker: Arc<TorrentTracker>, mut rx: tokio::sync::watch::Receiver<bool>, use_payload_ip: bool, simple_proxy_protocol: bool, proxy_addrs: Arc<Vec<IpAddr>>) {
+    async fn answer_loop(socket: Arc<UdpSocket>, tracker: Arc<TorrentTracker>, mut rx: tokio::sync::watch::Receiver<bool>, use_payload_ip: bool, simple_proxy_protocol: bool, proxy_addrs: Arc<Vec<IpRange>>) {
         let udp_sock = socket.local_addr().unwrap();
         let slave = tracker.config.tracker_config.cluster == ClusterMode::slave;
         let mut data = [0u8; crate::udp::udp::MAX_PACKET_SIZE];
@@ -486,14 +486,14 @@ impl UdpServer {
     /// Answers one datagram received from `remote_addr`; `None` means send nothing. With the
     /// response comes what the reply must start with: the Simple Proxy Protocol header the
     /// datagram arrived with, or nothing.
-    pub(crate) async fn answer<'a>(tracker: &TorrentTracker, remote_addr: SocketAddr, data: &'a [u8], use_payload_ip: bool, simple_proxy_protocol: bool, proxy_addrs: &[IpAddr]) -> Option<(Response, &'a [u8])> {
+    pub(crate) async fn answer<'a>(tracker: &TorrentTracker, remote_addr: SocketAddr, data: &'a [u8], use_payload_ip: bool, simple_proxy_protocol: bool, proxy_addrs: &[IpRange]) -> Option<(Response, &'a [u8])> {
         let (effective_addr, payload, prefix) = Self::split_spp(remote_addr, data, simple_proxy_protocol, proxy_addrs);
         // The announce packet's IP field is unauthenticated, exactly like the SPP header, so it
         // gets the same allowlist: honouring it from an arbitrary sender lets any client register
         // a third party's address as a peer and point the swarm at it. An empty list keeps the
         // legacy trust-anyone behaviour that config validation warns about at startup.
         let payload_ip_allowed = use_payload_ip
-            && (proxy_addrs.is_empty() || proxy_addrs.contains(&remote_addr.ip()));
+            && (proxy_addrs.is_empty() || proxy_addrs.iter().any(|range| range.contains(remote_addr.ip())));
         Self::handle_packet(effective_addr, payload, tracker, payload_ip_allowed).await.map(|response| (response, prefix))
     }
 
@@ -502,15 +502,16 @@ impl UdpServer {
     ///
     /// The header is honoured only with `simple_proxy_protocol` on and from a source in
     /// `proxy_addrs`: it is unauthenticated, so honouring it from an arbitrary sender lets anyone
-    /// choose their recorded address. An empty list trusts any sender, which configuration
-    /// validation warns about at startup. Cloudflare requires the header back on the reply ("your
+    /// choose their recorded address, and get past the connection-ID check that keeps the tracker
+    /// from reflecting replies at a forged source. An empty list trusts nobody (configuration
+    /// validation refuses it with `simple_proxy_protocol` on). Cloudflare requires the header back on the reply ("your
     /// origin must also prepend packets meant for the client with the same header"), which is why
     /// it is returned.
-    pub(crate) fn split_spp<'a>(remote_addr: SocketAddr, data: &'a [u8], simple_proxy_protocol: bool, proxy_addrs: &[IpAddr]) -> (SocketAddr, &'a [u8], &'a [u8]) {
+    pub(crate) fn split_spp<'a>(remote_addr: SocketAddr, data: &'a [u8], simple_proxy_protocol: bool, proxy_addrs: &[IpRange]) -> (SocketAddr, &'a [u8], &'a [u8]) {
         if !simple_proxy_protocol {
             return (remote_addr, data, &[]);
         }
-        if !proxy_addrs.is_empty() && !proxy_addrs.contains(&remote_addr.ip()) {
+        if !proxy_addrs.iter().any(|range| range.contains(remote_addr.ip())) {
             if has_spp_magic(data) {
                 debug!("[UDP SPP] Ignoring proxy header from untrusted source {remote_addr}");
             }
@@ -537,7 +538,7 @@ impl UdpServer {
     /// `remote_addr` when it comes, without waiting for it here, so a receive loop or worker
     /// keeps as many requests in flight as the traffic brings instead of one round trip at a
     /// time. `forward_request` caps how many wait at once.
-    pub(crate) fn forward_to_master(tracker: &Arc<TorrentTracker>, reply: UdpReply, remote_addr: SocketAddr, data: &[u8], simple_proxy_protocol: bool, proxy_addrs: &[IpAddr]) {
+    pub(crate) fn forward_to_master(tracker: &Arc<TorrentTracker>, reply: UdpReply, remote_addr: SocketAddr, data: &[u8], simple_proxy_protocol: bool, proxy_addrs: &[IpRange]) {
         let (effective_addr, payload, prefix) = Self::split_spp(remote_addr, data, simple_proxy_protocol, proxy_addrs);
         let payload = payload.to_vec();
         let prefix = SmallVec::<[u8; crate::udp::udp::SPP_HEADER_SIZE]>::from_slice(prefix);
@@ -673,17 +674,18 @@ impl UdpServer {
             || connection_id == Self::derive_connection_id(remote_address, window.wrapping_sub(1))
     }
 
-    /// Parses one datagram and produces the tracker response, mapping malformed input and
-    /// handler failures to BEP 15 error responses.
+    /// Parses one datagram and produces the tracker response, mapping handler failures to BEP 15
+    /// error responses.
     ///
-    /// `None` means send nothing: a datagram too short to carry a transaction id is no request at
-    /// all, and answering it from an unverified source address only turned the tracker into a
-    /// (small) reflector, 19 bytes back for 1 in.
+    /// `None` means send nothing, for every datagram that is no valid request. Answering one from
+    /// an unverified source address made the tracker a (small) reflector, and its "bad request"
+    /// reply is itself no valid request: two trackers, or a tracker and a UDP proxy in front of
+    /// one, sent with a forged source address to each other would answer each other for ever.
     pub async fn handle_packet(remote_addr: SocketAddr, payload: &[u8], tracker: &TorrentTracker, use_payload_ip: bool) -> Option<Response> {
         // A refused request keeps its reason ("unknown key", "torrent not on whitelist", ...), which
         // all used to go back as "bad request"; only an unparseable one is a bad request.
         let (transaction_id, error) = match Request::from_bytes(payload, MAX_SCRAPE_TORRENTS) {
-            Ok(request) => {
+            Some(request) => {
                 let tid = match &request {
                     Request::Connect(connect_request) => connect_request.transaction_id,
                     Request::Announce(announce_request) => announce_request.transaction_id,
@@ -697,12 +699,9 @@ impl UdpServer {
                     }
                 }
             }
-            Err(error) => {
+            None => {
                 tracker.update_stats_by_family(remote_addr.ip(), StatsEvent::Udp4BadRequest, StatsEvent::Udp6BadRequest, 1);
-                match error {
-                    RequestParseError::Sendable { transaction_id } => (transaction_id, ServerError::BadRequest),
-                    RequestParseError::Unsendable => return None,
-                }
+                return None;
             }
         };
         Some(UdpServer::handle_udp_error(error, transaction_id).await)
@@ -850,8 +849,9 @@ impl UdpServer {
             info_hash: InfoHash(request.info_hash.0),
             peer_id: PeerId(request.peer_id.0),
             port: request.port.0,
-            uploaded: request.bytes_uploaded.0 as u64,
-            downloaded: request.bytes_downloaded.0 as u64,
+            // A negative amount (a buggy client's -1) would cast to u64::MAX and be credited.
+            uploaded: request.bytes_uploaded.0.max(0) as u64,
+            downloaded: request.bytes_downloaded.0.max(0) as u64,
             left: request.bytes_left.0 as u64,
             compact: false,
             no_peer_id: false,
