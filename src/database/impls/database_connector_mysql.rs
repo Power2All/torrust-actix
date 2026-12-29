@@ -1,14 +1,15 @@
 use crate::common::common::hash_id;
 use crate::config::structs::configuration::Configuration;
+use crate::config::structs::database_structure_config_hash_list::DatabaseStructureConfigHashList;
 use crate::database::database::{
     redact_dsn,
     build_delete_hash_query,
     build_insert_ignore_hash_query,
     build_select_hash_query,
-    build_update_ignore_torrent_query,
-    build_upsert_torrent_query,
-    limit_offset,
-    upsert_conflict_clause
+    build_update_ignore_query,
+    build_upsert_query,
+    format_hash_value,
+    limit_offset
 };
 use crate::database::enums::database_drivers::DatabaseDrivers;
 use crate::database::structs::database_connector::DatabaseConnector;
@@ -16,12 +17,12 @@ use crate::database::structs::database_connector_mysql::DatabaseConnectorMySQL;
 use crate::stats::enums::stats_event::StatsEvent;
 use crate::tracker::enums::updates_action::UpdatesAction;
 use crate::tracker::structs::info_hash::InfoHash;
+use crate::tracker::structs::info_hash_list::InfoHashList;
 use crate::tracker::structs::torrent_entry::TorrentEntry;
-use crate::tracker::structs::torrent_update_data::TorrentUpdateData;
+use crate::tracker::structs::torrent_counts::TorrentCounts;
 use crate::tracker::structs::torrent_tracker::TorrentTracker;
 use crate::tracker::structs::user_entry_item::UserEntryItem;
 use crate::tracker::structs::user_id::UserId;
-use crate::tracker::types::peer_map::PeerMap;
 use futures_util::TryStreamExt;
 use log::{
     error,
@@ -203,16 +204,7 @@ impl DatabaseConnectorMySQL {
                 let completed_count = get_u64(&result, structure.column_completed.as_str());
                 tracker.add_torrent(
                     InfoHash(info_hash),
-                    TorrentEntry {
-                        seeds: PeerMap::default(),
-                        seeds_ipv6: PeerMap::default(),
-                        peers: PeerMap::default(),
-                        peers_ipv6: PeerMap::default(),
-                        rtc_seeds: PeerMap::default(),
-                        rtc_peers: PeerMap::default(),
-                        completed: completed_count,
-                        updated: std::time::Instant::now(),
-                    },
+                    TorrentEntry { completed: completed_count, ..TorrentEntry::new() },
                 );
                 torrents += 1;
                 completed += completed_count;
@@ -239,7 +231,7 @@ impl DatabaseConnectorMySQL {
     pub async fn save_torrents(
         &self,
         tracker: Arc<TorrentTracker>,
-        torrents: &BTreeMap<InfoHash, (TorrentUpdateData, UpdatesAction)>,
+        torrents: &BTreeMap<InfoHash, (TorrentCounts, UpdatesAction)>,
     ) -> Result<(), Error> {
         let mut transaction = self.pool.begin().await?;
         let mut handled = 0u64;
@@ -261,16 +253,13 @@ impl DatabaseConnectorMySQL {
                             &hash_str,
                             is_binary,
                         );
-                        if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(query)).execute(&mut *transaction).await {
-                            error!("{LOG_PREFIX} Error: {e}");
-                            return Err(e);
-                        }
+                        sqlx::query(sqlx::AssertSqlSafe(query)).execute(&mut *transaction).await?;
                     }
                 }
-                UpdatesAction::Add | UpdatesAction::Update => {
+                UpdatesAction::Add => {
                     if db_config.insert_vacant {
                         if db_config.update_peers {
-                            let query = build_upsert_torrent_query(
+                            let query = build_upsert_query(
                                 ENGINE,
                                 &structure.table_name,
                                 &structure.column_infohash,
@@ -279,32 +268,24 @@ impl DatabaseConnectorMySQL {
                                     (&structure.column_peers, &counts.peers_ipv4.to_string()),
                                 ],
                                 &[&structure.column_seeds, &structure.column_peers],
-                                &hash_str,
-                                is_binary,
+                                &format_hash_value(ENGINE, &hash_str, is_binary),
                             );
-                            if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(query)).execute(&mut *transaction).await {
-                                error!("{LOG_PREFIX} Error: {e}");
-                                return Err(e);
-                            }
+                            sqlx::query(sqlx::AssertSqlSafe(query)).execute(&mut *transaction).await?;
                         }
                         if db_config.update_completed {
-                            let query = build_upsert_torrent_query(
+                            let query = build_upsert_query(
                                 ENGINE,
                                 &structure.table_name,
                                 &structure.column_infohash,
                                 &[(&structure.column_completed, &counts.completed.to_string())],
                                 &[&structure.column_completed],
-                                &hash_str,
-                                is_binary,
+                                &format_hash_value(ENGINE, &hash_str, is_binary),
                             );
-                            if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(query)).execute(&mut *transaction).await {
-                                error!("{LOG_PREFIX} Error: {e}");
-                                return Err(e);
-                            }
+                            sqlx::query(sqlx::AssertSqlSafe(query)).execute(&mut *transaction).await?;
                         }
                     } else {
                         if db_config.update_peers {
-                            let query = build_update_ignore_torrent_query(
+                            let query = build_update_ignore_query(
                                 ENGINE,
                                 &structure.table_name,
                                 &structure.column_infohash,
@@ -312,27 +293,19 @@ impl DatabaseConnectorMySQL {
                                     (&structure.column_seeds, &counts.seeds_ipv4.to_string()),
                                     (&structure.column_peers, &counts.peers_ipv4.to_string()),
                                 ],
-                                &hash_str,
-                                is_binary,
+                                &format_hash_value(ENGINE, &hash_str, is_binary),
                             );
-                            if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(query)).execute(&mut *transaction).await {
-                                error!("{LOG_PREFIX} Error: {e}");
-                                return Err(e);
-                            }
+                            sqlx::query(sqlx::AssertSqlSafe(query)).execute(&mut *transaction).await?;
                         }
                         if db_config.update_completed {
-                            let query = build_update_ignore_torrent_query(
+                            let query = build_update_ignore_query(
                                 ENGINE,
                                 &structure.table_name,
                                 &structure.column_infohash,
                                 &[(&structure.column_completed, &counts.completed.to_string())],
-                                &hash_str,
-                                is_binary,
+                                &format_hash_value(ENGINE, &hash_str, is_binary),
                             );
-                            if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(query)).execute(&mut *transaction).await {
-                                error!("{LOG_PREFIX} Error: {e}");
-                                return Err(e);
-                            }
+                            sqlx::query(sqlx::AssertSqlSafe(query)).execute(&mut *transaction).await?;
                         }
                     }
                 }
@@ -343,19 +316,18 @@ impl DatabaseConnectorMySQL {
             transaction = self.commit_chunk(transaction, &mut in_chunk, chunk_size).await?;
         }
         info!("{LOG_PREFIX} Handled {handled} torrents");
-        self.commit(transaction).await
+        transaction.commit().await
     }
 
-    /// Loads the persisted whitelist in pages into the tracker; returns the number of entries.
+    /// Loads a persisted whitelist or blacklist table in pages into `list`; returns the number of entries.
     ///
     /// # Errors
     ///
     /// Returns the underlying `sqlx` error when the database operation fails.
-    pub async fn load_whitelist(&self, tracker: Arc<TorrentTracker>) -> Result<u64, Error> {
+    pub async fn load_hash_list(&self, structure: &DatabaseStructureConfigHashList, list: &InfoHashList, label: &str) -> Result<u64, Error> {
         let mut start = 0u64;
         let length = 100_000_u64;
         let mut hashes = 0u64;
-        let structure = &tracker.config.database_structure.whitelist;
         let is_binary = structure.bin_type_infohash;
         loop {
             let query = build_select_hash_query(
@@ -373,39 +345,40 @@ impl DatabaseConnectorMySQL {
                 let info_hash: [u8; 20] =
                     <[u8; 20]>::try_from(&hex::decode(info_hash_data).unwrap()[0..20])
                         .unwrap();
-                tracker.add_whitelist(InfoHash(info_hash));
+                list.add(InfoHash(info_hash));
                 hashes += 1;
             }
             start += length;
             if hashes < start {
                 break;
             }
-            info!("{LOG_PREFIX} Handled {hashes} whitelisted torrents");
+            info!("{LOG_PREFIX} Handled {hashes} {label} torrents");
         }
-        info!("{LOG_PREFIX} Handled {hashes} whitelisted torrents");
+        info!("{LOG_PREFIX} Handled {hashes} {label} torrents");
         Ok(hashes)
     }
 
-    /// Persists whitelist additions/removals in a single transaction; returns the rows written.
+    /// Persists whitelist or blacklist additions/removals in a single transaction; returns the rows written.
     ///
     /// # Errors
     ///
     /// Returns the underlying `sqlx` error when the database operation fails.
-    pub async fn save_whitelist(
+    pub async fn save_hash_list(
         &self,
-        tracker: Arc<TorrentTracker>,
-        whitelists: Vec<(InfoHash, UpdatesAction)>,
+        structure: &DatabaseStructureConfigHashList,
+        remove_action: bool,
+        updates: &[(InfoHash, UpdatesAction)],
+        label: &str,
     ) -> Result<u64, Error> {
         let mut transaction = self.pool.begin().await?;
         let mut handled = 0u64;
-        let structure = &tracker.config.database_structure.whitelist;
         let is_binary = structure.bin_type_infohash;
-        for (info_hash, updates_action) in &whitelists {
+        for (info_hash, updates_action) in updates {
             handled += 1;
             let hash_str = info_hash.to_string();
             match updates_action {
                 UpdatesAction::Remove => {
-                    if tracker.config.database.remove_action {
+                    if remove_action {
                         let query = build_delete_hash_query(
                             ENGINE,
                             &structure.table_name,
@@ -413,13 +386,10 @@ impl DatabaseConnectorMySQL {
                             &hash_str,
                             is_binary,
                         );
-                        if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(query)).execute(&mut *transaction).await {
-                            error!("{LOG_PREFIX} Error: {e}");
-                            return Err(e);
-                        }
+                        sqlx::query(sqlx::AssertSqlSafe(query)).execute(&mut *transaction).await?;
                     }
                 }
-                UpdatesAction::Add | UpdatesAction::Update => {
+                UpdatesAction::Add => {
                     let query = build_insert_ignore_hash_query(
                         ENGINE,
                         &structure.table_name,
@@ -427,114 +397,15 @@ impl DatabaseConnectorMySQL {
                         &hash_str,
                         is_binary,
                     );
-                    if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(query)).execute(&mut *transaction).await {
-                        error!("{LOG_PREFIX} Error: {e}");
-                        return Err(e);
-                    }
+                    sqlx::query(sqlx::AssertSqlSafe(query)).execute(&mut *transaction).await?;
                 }
             }
             if (handled as f64 / 1000f64).fract() == 0.0 {
-                info!("{LOG_PREFIX} Handled {handled} whitelisted torrents");
+                info!("{LOG_PREFIX} Handled {handled} {label} torrents");
             }
         }
-        info!("{LOG_PREFIX} Handled {handled} whitelisted torrents");
-        self.commit(transaction).await?;
-        Ok(handled)
-    }
-
-    /// Loads the persisted blacklist in pages into the tracker; returns the number of entries.
-    ///
-    /// # Errors
-    ///
-    /// Returns the underlying `sqlx` error when the database operation fails.
-    pub async fn load_blacklist(&self, tracker: Arc<TorrentTracker>) -> Result<u64, Error> {
-        let mut start = 0u64;
-        let length = 100_000_u64;
-        let mut hashes = 0u64;
-        let structure = &tracker.config.database_structure.blacklist;
-        let is_binary = structure.bin_type_infohash;
-        loop {
-            let query = build_select_hash_query(
-                ENGINE,
-                &structure.table_name,
-                &structure.column_infohash,
-                &[],
-                is_binary,
-                start,
-                length,
-            );
-            let mut rows = sqlx::query(sqlx::AssertSqlSafe(query)).fetch(&self.pool);
-            while let Some(result) = rows.try_next().await? {
-                let info_hash_data: &[u8] = result.get(structure.column_infohash.as_str());
-                let info_hash: [u8; 20] =
-                    <[u8; 20]>::try_from(&hex::decode(info_hash_data).unwrap()[0..20])
-                        .unwrap();
-                tracker.add_blacklist(InfoHash(info_hash));
-                hashes += 1;
-            }
-            start += length;
-            if hashes < start {
-                break;
-            }
-            info!("{LOG_PREFIX} Handled {hashes} blacklisted torrents");
-        }
-        info!("{LOG_PREFIX} Handled {hashes} blacklisted torrents");
-        Ok(hashes)
-    }
-
-    /// Persists blacklist additions/removals in a single transaction; returns the rows written.
-    ///
-    /// # Errors
-    ///
-    /// Returns the underlying `sqlx` error when the database operation fails.
-    pub async fn save_blacklist(
-        &self,
-        tracker: Arc<TorrentTracker>,
-        blacklists: Vec<(InfoHash, UpdatesAction)>,
-    ) -> Result<u64, Error> {
-        let mut transaction = self.pool.begin().await?;
-        let mut handled = 0u64;
-        let structure = &tracker.config.database_structure.blacklist;
-        let is_binary = structure.bin_type_infohash;
-        for (info_hash, updates_action) in &blacklists {
-            handled += 1;
-            let hash_str = info_hash.to_string();
-            match updates_action {
-                UpdatesAction::Remove => {
-                    if tracker.config.database.remove_action {
-                        let query = build_delete_hash_query(
-                            ENGINE,
-                            &structure.table_name,
-                            &structure.column_infohash,
-                            &hash_str,
-                            is_binary,
-                        );
-                        if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(query)).execute(&mut *transaction).await {
-                            error!("{LOG_PREFIX} Error: {e}");
-                            return Err(e);
-                        }
-                    }
-                }
-                UpdatesAction::Add | UpdatesAction::Update => {
-                    let query = build_insert_ignore_hash_query(
-                        ENGINE,
-                        &structure.table_name,
-                        &structure.column_infohash,
-                        &hash_str,
-                        is_binary,
-                    );
-                    if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(query)).execute(&mut *transaction).await {
-                        error!("{LOG_PREFIX} Error: {e}");
-                        return Err(e);
-                    }
-                }
-            }
-            if (handled as f64 / 1000f64).fract() == 0.0 {
-                info!("{LOG_PREFIX} Handled {handled} blacklisted torrents");
-            }
-        }
-        info!("{LOG_PREFIX} Handled {handled} blacklisted torrents");
-        self.commit(transaction).await?;
+        info!("{LOG_PREFIX} Handled {handled} {label} torrents");
+        transaction.commit().await?;
         Ok(handled)
     }
 
@@ -605,26 +476,19 @@ impl DatabaseConnectorMySQL {
                             &hash_str,
                             is_binary,
                         );
-                        if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(query)).execute(&mut *transaction).await {
-                            error!("{LOG_PREFIX} Error: {e}");
-                            return Err(e);
-                        }
+                        sqlx::query(sqlx::AssertSqlSafe(query)).execute(&mut *transaction).await?;
                     }
                 }
-                UpdatesAction::Add | UpdatesAction::Update => {
-                    let query = build_upsert_torrent_query(
+                UpdatesAction::Add => {
+                    let query = build_upsert_query(
                         ENGINE,
                         &structure.table_name,
                         &structure.column_hash,
                         &[(&structure.column_timeout, &timeout.to_string())],
                         &[&structure.column_timeout],
-                        &hash_str,
-                        is_binary,
+                        &format_hash_value(ENGINE, &hash_str, is_binary),
                     );
-                    if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(query)).execute(&mut *transaction).await {
-                        error!("{LOG_PREFIX} Error: {e}");
-                        return Err(e);
-                    }
+                    sqlx::query(sqlx::AssertSqlSafe(query)).execute(&mut *transaction).await?;
                 }
             }
             if (handled as f64 / 1000f64).fract() == 0.0 {
@@ -632,7 +496,7 @@ impl DatabaseConnectorMySQL {
             }
         }
         info!("{LOG_PREFIX} Handled {handled} keys");
-        self.commit(transaction).await?;
+        transaction.commit().await?;
         Ok(handled)
     }
 
@@ -781,81 +645,37 @@ impl DatabaseConnectorMySQL {
                         if let Some(uuid) = id_uuid_raw {
                             statement = statement.bind(uuid);
                         }
-                        if let Err(e) = statement.execute(&mut *transaction).await {
-                            error!("{LOG_PREFIX} Error: {e}");
-                            return Err(e);
-                        }
+                        statement.execute(&mut *transaction).await?;
                     }
                 }
-                UpdatesAction::Add | UpdatesAction::Update => {
+                UpdatesAction::Add => {
                     // Bound on the same terms as the removal path above, so every statement that
                     // carries a user identifier treats the UUID as data rather than as SQL.
                     let id_placeholder = if id_uuid_raw.is_some() { "?" } else { id_val.as_str() };
-                    let key_value = if is_binary_key {
-                        format!("UNHEX('{}')", user_entry_item.key)
-                    } else {
-                        format!("'{}'", user_entry_item.key)
-                    };
+                    let key_value = format_hash_value(ENGINE, &user_entry_item.key.to_string(), is_binary_key);
+                    let uploaded = user_entry_item.uploaded.to_string();
+                    let downloaded = user_entry_item.downloaded.to_string();
+                    let completed = user_entry_item.completed.to_string();
+                    let active = user_entry_item.active.to_string();
+                    let updated = user_entry_item.updated.to_string();
+                    let values = [
+                        (structure.column_key.as_str(), key_value.as_str()),
+                        (structure.column_uploaded.as_str(), uploaded.as_str()),
+                        (structure.column_downloaded.as_str(), downloaded.as_str()),
+                        (structure.column_completed.as_str(), completed.as_str()),
+                        (structure.column_active.as_str(), active.as_str()),
+                        (structure.column_updated.as_str(), updated.as_str()),
+                    ];
                     let query = if db_config.insert_vacant {
-                        let conflict_clause = upsert_conflict_clause(
-                            ENGINE,
-                            id_col,
-                            &[
-                                &structure.column_key,
-                                &structure.column_uploaded,
-                                &structure.column_downloaded,
-                                &structure.column_completed,
-                                &structure.column_active,
-                                &structure.column_updated,
-                            ],
-                        );
-                        format!(
-                            "INSERT INTO `{}` (`{}`, `{}`, `{}`, `{}`, `{}`, `{}`, `{}`) VALUES ({}, {}, {}, {}, {}, {}, {}) {}",
-                            structure.table_name,
-                            id_col,
-                            structure.column_key,
-                            structure.column_uploaded,
-                            structure.column_downloaded,
-                            structure.column_completed,
-                            structure.column_active,
-                            structure.column_updated,
-                            id_placeholder,
-                            key_value,
-                            user_entry_item.uploaded,
-                            user_entry_item.downloaded,
-                            user_entry_item.completed,
-                            user_entry_item.active,
-                            user_entry_item.updated,
-                            conflict_clause
-                        )
+                        build_upsert_query(ENGINE, &structure.table_name, id_col, &values, &values.map(|(column, _)| column), id_placeholder)
                     } else {
-                        format!(
-                            "UPDATE IGNORE `{}` SET `{}`={}, `{}`={}, `{}`={}, `{}`={}, `{}`={}, `{}`={} WHERE `{}`={}",
-                            structure.table_name,
-                            structure.column_key,
-                            key_value,
-                            structure.column_uploaded,
-                            user_entry_item.uploaded,
-                            structure.column_downloaded,
-                            user_entry_item.downloaded,
-                            structure.column_completed,
-                            user_entry_item.completed,
-                            structure.column_active,
-                            user_entry_item.active,
-                            structure.column_updated,
-                            user_entry_item.updated,
-                            id_col,
-                            id_placeholder
-                        )
+                        build_update_ignore_query(ENGINE, &structure.table_name, id_col, &values, id_placeholder)
                     };
                     let mut statement = sqlx::query(sqlx::AssertSqlSafe(query));
                     if let Some(uuid) = id_uuid_raw {
                         statement = statement.bind(uuid);
                     }
-                    if let Err(e) = statement.execute(&mut *transaction).await {
-                        error!("{LOG_PREFIX} Error: {e}");
-                        return Err(e);
-                    }
+                    statement.execute(&mut *transaction).await?;
                 }
             }
             if (handled as f64 / 1000f64).fract() == 0.0 || users.len() as u64 == handled {
@@ -864,7 +684,7 @@ impl DatabaseConnectorMySQL {
             transaction = self.commit_chunk(transaction, &mut in_chunk, chunk_size).await?;
         }
         info!("{LOG_PREFIX} Handled {handled} users");
-        self.commit(transaction).await
+        transaction.commit().await
     }
 
     /// Zeroes the seeds and peers columns of every torrent row.
@@ -879,12 +699,9 @@ impl DatabaseConnectorMySQL {
             "UPDATE `{}` SET `{}`=0, `{}`=0",
             structure.table_name, structure.column_seeds, structure.column_peers
         );
-        if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(query)).execute(&mut *transaction).await {
-            error!("{LOG_PREFIX} Error: {e}");
-            return Err(e);
-        }
-        self.commit(transaction).await?;
-        Ok(())
+        // Not behind the dispatcher's `with_retry!`, which logs every other failure, so log here.
+        sqlx::query(sqlx::AssertSqlSafe(query)).execute(&mut *transaction).await.inspect_err(|e| error!("{LOG_PREFIX} Error: {e}"))?;
+        transaction.commit().await.inspect_err(|e| error!("{LOG_PREFIX} Error: {e}"))
     }
 
     /// Commits and reopens the transaction every `chunk_size` rows.
@@ -898,23 +715,8 @@ impl DatabaseConnectorMySQL {
         if chunk_size == 0 || *in_chunk < chunk_size {
             return Ok(transaction);
         }
-        self.commit(transaction).await?;
+        transaction.commit().await?;
         *in_chunk = 0;
-        self.pool.begin().await.inspect_err(|e| error!("{LOG_PREFIX} Error: {e}"))
-    }
-
-    /// Commits the given transaction, logging and returning any failure.
-    ///
-    /// # Errors
-    ///
-    /// Returns the underlying `sqlx` error when the database operation fails.
-    pub async fn commit(&self, transaction: Transaction<'_, MySql>) -> Result<(), Error> {
-        match transaction.commit().await {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                error!("{LOG_PREFIX} Error: {e}");
-                Err(e)
-            }
-        }
+        self.pool.begin().await
     }
 }

@@ -208,6 +208,33 @@ fn build_announce_packet(connection_id: i64, path: Option<&[u8]>) -> Vec<u8> {
     packet
 }
 
+#[test]
+fn test_udp_announce_url_data_option() {
+    let path_of = |packet: &[u8]| match Request::from_bytes(packet, 74) {
+        Ok(Request::Announce(announce)) => announce.path,
+        other => panic!("expected an announce, got {other:?}"),
+    };
+    assert_eq!(path_of(&build_announce_packet(0, None)), "");
+    assert_eq!(path_of(&build_announce_packet(0, Some(b"/announce/abc"))), "/announce/abc");
+    assert_eq!(path_of(&build_announce_packet(0, Some(b""))), "");
+    // Bytes past the declared size are ignored.
+    let mut trailing = build_announce_packet(0, Some(b"/a"));
+    trailing.extend_from_slice(b"xyz");
+    assert_eq!(path_of(&trailing), "/a");
+    // A size larger than what is left, a missing size, a non-UTF-8 path and another option type
+    // all read as no path.
+    let mut truncated = build_announce_packet(0, Some(b"/announce"));
+    truncated.pop();
+    assert_eq!(path_of(&truncated), "");
+    let mut no_size = build_announce_packet(0, None);
+    no_size.push(2);
+    assert_eq!(path_of(&no_size), "");
+    assert_eq!(path_of(&build_announce_packet(0, Some(&[0xFF, 0xFE]))), "");
+    let mut other_option = build_announce_packet(0, Some(b"/announce"));
+    other_option[98] = 1;
+    assert_eq!(path_of(&other_option), "");
+}
+
 #[tokio::test]
 async fn test_udp_announce_requires_valid_connection_id() {
     use torrust_actix::tracker::structs::torrent_tracker::TorrentTracker;
@@ -220,12 +247,12 @@ async fn test_udp_announce_requires_valid_connection_id() {
 
     // An id the tracker never issued must be refused, or it acts as a UDP reflector.
     let forged = build_announce_packet(0x0123_4567_89ab_cdef, None);
-    let response = UdpServer::handle_packet(addr, &forged, tracker.clone(), false).await.unwrap();
+    let response = UdpServer::handle_packet(addr, &forged, &tracker, false).await.unwrap();
     assert!(matches!(response, Response::Error(_)), "forged connection id must be rejected");
 
     let issued = UdpServer::get_connection_id(&addr).await;
     let valid = build_announce_packet(issued.0, None);
-    let response = UdpServer::handle_packet(addr, &valid, tracker.clone(), false).await.unwrap();
+    let response = UdpServer::handle_packet(addr, &valid, &tracker, false).await.unwrap();
     assert!(matches!(response, Response::AnnounceIpv4(_)), "issued connection id must be accepted, got {response:?}");
 }
 
@@ -262,7 +289,7 @@ async fn test_udp_announce_path_slicing_does_not_panic() {
     for path in paths {
         let packet = build_announce_packet(issued.0, Some(&path));
         // Any outcome is fine as long as it is a response and not a panic.
-        let _ = UdpServer::handle_packet(addr, &packet, tracker.clone(), false).await;
+        let _ = UdpServer::handle_packet(addr, &packet, &tracker, false).await;
     }
 }
 
@@ -298,7 +325,7 @@ async fn test_udp_user_key_path_with_keys_off() {
         (format!("/announce/{}", "3".repeat(40)), false),
     ] {
         let packet = build_announce_packet(issued.0, Some(path.as_bytes()));
-        let response = UdpServer::handle_packet(addr, &packet, tracker.clone(), false).await.unwrap();
+        let response = UdpServer::handle_packet(addr, &packet, &tracker, false).await.unwrap();
         assert_eq!(matches!(response, Response::AnnounceIpv4(_)), accepted, "{path}: {response:?}");
     }
 
@@ -318,7 +345,7 @@ async fn test_udp_user_key_path_with_keys_off() {
         torrents_active: BTreeMap::new(),
     });
     let packet = build_announce_packet(issued.0, Some(format!("/announce/{}/{key_hex}", hex::encode(other_key.0)).as_bytes()));
-    let response = UdpServer::handle_packet(addr, &packet, tracker.clone(), false).await.unwrap();
+    let response = UdpServer::handle_packet(addr, &packet, &tracker, false).await.unwrap();
     assert!(matches!(response, Response::AnnounceIpv4(_)), "{response:?}");
     assert!(tracker.get_user(other_id).unwrap().torrents_active.is_empty(), "the placeholder's user must not be credited");
 }
@@ -331,12 +358,12 @@ async fn test_udp_replies_only_where_a_reply_belongs() {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 6881);
     let tracker = common::create_test_tracker().await;
     // Too short to carry a transaction id: no reply, rather than 19 bytes to a forged source.
-    assert!(UdpServer::handle_packet(addr, &[0u8], tracker.clone(), false).await.is_none());
+    assert!(UdpServer::handle_packet(addr, &[0u8], &tracker, false).await.is_none());
     // An unknown action still names its transaction, so the client gets its error.
     let mut unknown = 0i64.to_be_bytes().to_vec();
     unknown.extend_from_slice(&99i32.to_be_bytes());
     unknown.extend_from_slice(&4242i32.to_be_bytes());
-    match UdpServer::handle_packet(addr, &unknown, tracker.clone(), false).await {
+    match UdpServer::handle_packet(addr, &unknown, &tracker, false).await {
         Some(Response::Error(error)) => assert_eq!(error.transaction_id, TransactionId(4242)),
         other => panic!("expected an error reply, got {other:?}"),
     }
@@ -349,7 +376,7 @@ async fn test_udp_replies_only_where_a_reply_belongs() {
     scrape.extend_from_slice(&2i32.to_be_bytes());
     scrape.extend_from_slice(&7i32.to_be_bytes());
     scrape.extend_from_slice(&[0xAAu8; 20]);
-    match UdpServer::handle_packet(addr, &scrape, tracker, false).await {
+    match UdpServer::handle_packet(addr, &scrape, &tracker, false).await {
         Some(Response::Error(error)) => assert_eq!(error.message, "unknown key", "the refusal keeps its reason"),
         other => panic!("expected an error reply, got {other:?}"),
     }

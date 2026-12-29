@@ -1,7 +1,6 @@
 use crate::tracker::structs::response_peer::ResponsePeer;
 use crate::tracker::structs::torrent_counts::TorrentCounts;
 use crate::tracker::types::peer_map::PeerMap;
-use std::time::Instant;
 
 /// Upper bound on peers copied out of any one *BitTorrent* map when building a snapshot.
 ///
@@ -22,12 +21,12 @@ pub const SNAPSHOT_RTC_PEER_CAP: usize = 128;
 ///
 /// The BitTorrent maps hold [`ResponsePeer`] in a `Vec`: they are already segregated by seed/leech
 /// and address family, every consumer iterates them linearly, and nothing outside the RTC path
-/// reads more than the address and the id. The RtcTorrent maps keep whole [`TorrentPeer`] values
+/// reads more than the address and the id. The RtcTorrent maps keep whole [`TorrentPeer`](crate::tracker::structs::torrent_peer::TorrentPeer) values
 /// because the signalling response needs each peer's SDP state.
 ///
 /// `counts` carries the exact full-swarm totals; the maps are capped, so their lengths are not
 /// the swarm size and must never be reported as it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct AnnounceEntry {
     /// IPv4 seeders.
     pub seeds: Vec<ResponsePeer>,
@@ -41,10 +40,6 @@ pub struct AnnounceEntry {
     pub rtc_seeds: PeerMap,
     /// WebRTC leechers, with their signalling state.
     pub rtc_peers: PeerMap,
-    /// Times this torrent has been completed.
-    pub completed: u64,
-    /// When the underlying entry was last modified.
-    pub updated: Instant,
     /// Exact swarm totals, captured under the same lock.
     pub counts: TorrentCounts,
 }

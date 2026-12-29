@@ -119,4 +119,32 @@ mod config_tests {
             assert_eq!(debug_str, "standalone");
         }
     }
+
+    /// The `TRACKER__CLUSTER`, `TRACKER__CLUSTER_ENCODING`, `DATABASE__ENGINE` and `CACHE__ENGINE`
+    /// overrides parse through `ValueEnum`; they must accept exactly the lowercase variant names
+    /// the hand-written matches did, case-sensitively.
+    mod env_value_enum_tests {
+        use crate::cache::enums::cache_engine::CacheEngine;
+        use crate::config::enums::cluster_encoding::ClusterEncoding;
+        use crate::config::enums::cluster_mode::ClusterMode;
+        use crate::database::enums::database_drivers::DatabaseDrivers;
+        use clap::ValueEnum;
+
+        #[test]
+        fn test_env_enum_names() {
+            assert_eq!(ClusterMode::from_str("standalone", false), Ok(ClusterMode::standalone));
+            assert_eq!(ClusterMode::from_str("master", false), Ok(ClusterMode::master));
+            assert_eq!(ClusterMode::from_str("slave", false), Ok(ClusterMode::slave));
+            assert!(ClusterMode::from_str("Master", false).is_err());
+            assert_eq!(ClusterEncoding::from_str("binary", false), Ok(ClusterEncoding::binary));
+            assert_eq!(ClusterEncoding::from_str("json", false), Ok(ClusterEncoding::json));
+            assert_eq!(ClusterEncoding::from_str("msgpack", false), Ok(ClusterEncoding::msgpack));
+            assert_eq!(DatabaseDrivers::from_str("sqlite3", false), Ok(DatabaseDrivers::sqlite3));
+            assert_eq!(DatabaseDrivers::from_str("mysql", false), Ok(DatabaseDrivers::mysql));
+            assert_eq!(DatabaseDrivers::from_str("pgsql", false), Ok(DatabaseDrivers::pgsql));
+            assert!(DatabaseDrivers::from_str("MySQL", false).is_err());
+            assert_eq!(CacheEngine::from_str("redis", false), Ok(CacheEngine::redis));
+            assert_eq!(CacheEngine::from_str("memcache", false), Ok(CacheEngine::memcache));
+        }
+    }
 }

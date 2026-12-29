@@ -1,4 +1,5 @@
 use crate::api::api::{
+    api_clear_table,
     api_guard,
     api_json_body,
     parse_hex_id
@@ -69,6 +70,36 @@ fn user_removal_entry(id: &str, id_uuid: bool) -> Option<UserEntryItem>
     })
 }
 
+/// Builds the entry stored for a POSTed user: `id` is validated against the configured identifier
+/// form (`400 invalid uuid` / `400 invalid id`) and hashed into the [`UserId`] it is stored under.
+/// `stats` is `(uploaded, downloaded, completed, updated, active)`.
+fn build_user(id: &str, key: UserId, stats: (u64, u64, u64, u64, u8), id_uuid: bool) -> Result<(UserId, UserEntryItem), Box<HttpResponse>>
+{
+    let (uploaded, downloaded, completed, updated, active) = stats;
+    let (user_id, user_uuid) = if id_uuid {
+        if !is_uuid(id) {
+            return Err(Box::new(HttpResponse::BadRequest().content_type(ContentType::json()).json(json!({"status": "invalid uuid"}))));
+        }
+        (None, Some(id.to_lowercase()))
+    } else {
+        match id.parse::<u64>() {
+            Ok(user_id) => (Some(user_id), None),
+            Err(_) => return Err(Box::new(HttpResponse::BadRequest().content_type(ContentType::json()).json(json!({"status": "invalid id"})))),
+        }
+    };
+    Ok((UserId(hash_id(id)), UserEntryItem {
+        key,
+        user_id,
+        user_uuid,
+        uploaded,
+        downloaded,
+        completed,
+        updated,
+        active,
+        torrents_active: BTreeMap::new(),
+    }))
+}
+
 /// `GET /api/user/{id}` — returns a user entry as JSON; `{id}` is the user id or UUID.
 pub async fn api_service_user_get(request: HttpRequest, path: web::Path<String>, data: Data<Arc<ApiServiceData>>) -> HttpResponse
 {
@@ -110,36 +141,14 @@ pub async fn api_service_user_post(request: HttpRequest, path: web::Path<(String
         Ok(id) => id,
         Err(response) => return *response,
     };
-    let mut user_entry = UserEntryItem {
-        key: key_hash,
-        user_id: None,
-        user_uuid: None,
-        uploaded,
-        downloaded,
-        completed,
-        updated,
-        active,
-        torrents_active: BTreeMap::new(),
-    };
-    let id_hash = if data.torrent_tracker.config.database_structure.users.id_uuid {
-        if !is_uuid(&id) {
-            return HttpResponse::BadRequest().content_type(ContentType::json()).json(json!({"status": "invalid uuid"}));
-        }
-        user_entry.user_uuid = Some(id.to_lowercase());
-        hash_id(&id)
-    } else {
-        match id.parse::<u64>() {
-            Ok(user_id) => {
-                user_entry.user_id = Some(user_id);
-                hash_id(&id)
-            }
-            Err(_) => return HttpResponse::BadRequest().content_type(ContentType::json()).json(json!({"status": "invalid id"})),
-        }
+    let (id_hash, user_entry) = match build_user(&id, key_hash, (uploaded, downloaded, completed, updated, active), data.torrent_tracker.config.database_structure.users.id_uuid) {
+        Ok(user) => user,
+        Err(response) => return *response,
     };
     if data.torrent_tracker.config.database_structure.users.persistent.unwrap_or(data.torrent_tracker.config.database.persistent) {
-        let _ = data.torrent_tracker.add_user_update(UserId(id_hash), user_entry.clone(), UpdatesAction::Add);
+        let _ = data.torrent_tracker.add_user_update(id_hash, user_entry.clone(), UpdatesAction::Add);
     }
-    if data.torrent_tracker.add_user(UserId(id_hash), user_entry) {
+    if data.torrent_tracker.add_user(id_hash, user_entry) {
         HttpResponse::Ok().content_type(ContentType::json()).json(json!({"status": "user_hash added"}))
     } else {
         HttpResponse::NotModified().content_type(ContentType::json()).json(json!({"status": "user_hash updated"}))
@@ -164,33 +173,11 @@ pub async fn api_service_users_post(request: HttpRequest, payload: web::Payload,
                 Ok(id) => id,
                 Err(_) => return HttpResponse::BadRequest().content_type(ContentType::json()).json(json!({"status": "invalid key_hash"})),
             };
-            let mut user_entry = UserEntryItem {
-                key: key_hash,
-                user_id: None,
-                user_uuid: None,
-                uploaded,
-                downloaded,
-                completed,
-                updated,
-                active,
-                torrents_active: BTreeMap::new(),
+            let (id_hash, user_entry) = match build_user(&id, key_hash, (uploaded, downloaded, completed, updated, active), data.torrent_tracker.config.database_structure.users.id_uuid) {
+                Ok(user) => user,
+                Err(response) => return *response,
             };
-            let id_hash = if data.torrent_tracker.config.database_structure.users.id_uuid {
-                if !is_uuid(&id) {
-                    return HttpResponse::BadRequest().content_type(ContentType::json()).json(json!({"status": "invalid uuid"}));
-                }
-                user_entry.user_uuid = Some(id.to_lowercase());
-                hash_id(&id)
-            } else {
-                match id.parse::<u64>() {
-                    Ok(user_id) => {
-                        user_entry.user_id = Some(user_id);
-                        hash_id(&id)
-                    }
-                    Err(_) => return HttpResponse::BadRequest().content_type(ContentType::json()).json(json!({"status": "invalid id"})),
-                }
-            };
-            validated.push((id, UserId(id_hash), user_entry));
+            validated.push((id, id_hash, user_entry));
         }
     }
     let mut users_output = HashMap::with_capacity(validated.len());
@@ -273,46 +260,31 @@ pub fn api_service_users_return_json(id: String, data: Data<Arc<ApiServiceData>>
     match data.torrent_tracker.get_user(UserId(id_hash)) {
         None => (StatusCode::NOT_FOUND, json!({"status": "unknown user_hash"})),
         Some(user_data) => {
-            let response = if uses_uuid {
-                json!({
-                    "status": "ok",
-                    "uuid": user_data.user_uuid,
-                    "key": user_data.key,
-                    "uploaded": user_data.uploaded,
-                    "downloaded": user_data.downloaded,
-                    "completed": user_data.completed,
-                    "updated": user_data.updated,
-                    "active": user_data.active,
-                    "torrents_active": user_data.torrents_active
-                })
+            let (id_key, id_value) = if uses_uuid {
+                ("uuid", json!(user_data.user_uuid))
             } else {
-                json!({
-                    "status": "ok",
-                    "id": user_data.user_id,
-                    "key": user_data.key,
-                    "uploaded": user_data.uploaded,
-                    "downloaded": user_data.downloaded,
-                    "completed": user_data.completed,
-                    "updated": user_data.updated,
-                    "active": user_data.active,
-                    "torrents_active": user_data.torrents_active
-                })
+                ("id", json!(user_data.user_id))
             };
-            (StatusCode::OK, response)
+            (StatusCode::OK, json!({
+                "status": "ok",
+                id_key: id_value,
+                "key": user_data.key,
+                "uploaded": user_data.uploaded,
+                "downloaded": user_data.downloaded,
+                "completed": user_data.completed,
+                "updated": user_data.updated,
+                "active": user_data.active,
+                "torrents_active": user_data.torrents_active
+            }))
         }
     }
 }
 /// `DELETE /api/users/clear` — removes all users.
 pub async fn api_service_users_clear(request: HttpRequest, data: Data<Arc<ApiServiceData>>) -> HttpResponse
 {
-    if let Some(response) = api_guard(&request, &data).await { return response; }
-    if data.torrent_tracker.config.database_structure.users.persistent.unwrap_or(data.torrent_tracker.config.database.persistent) {
-        let table = data.torrent_tracker.config.database_structure.users.table_name.clone();
-        if data.torrent_tracker.sqlx.clear_table(&table).await.is_err() {
-            return HttpResponse::InternalServerError().content_type(ContentType::json()).json(json!({"status": "database error"}));
-        }
-    }
-    data.torrent_tracker.clear_users();
-    data.torrent_tracker.clear_user_updates();
-    HttpResponse::Ok().content_type(ContentType::json()).json(json!({"status": "ok"}))
+    let structure = &data.torrent_tracker.config.database_structure.users;
+    api_clear_table(&request, &data, structure.persistent, &structure.table_name, || {
+        data.torrent_tracker.clear_users();
+        data.torrent_tracker.clear_user_updates();
+    }).await
 }

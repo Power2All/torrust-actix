@@ -117,16 +117,6 @@
                       "format": "int64",
                       "example": 1234567890
                     },
-                    "timestamp_run_timeout": {
-                      "type": "integer",
-                      "format": "int64",
-                      "example": 1234567890
-                    },
-                    "timestamp_run_console": {
-                      "type": "integer",
-                      "format": "int64",
-                      "example": 1234567890
-                    },
                     "timestamp_run_keys_timeout": {
                       "type": "integer",
                       "format": "int64",

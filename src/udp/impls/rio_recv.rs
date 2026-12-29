@@ -305,6 +305,7 @@ pub fn run(
                     }
                 }
             }
+            parse_pool.notify.notify_one();
             unsafe { notify(ctx.cq); }
             if (count as usize) < results.len() {
                 break;

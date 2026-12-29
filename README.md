@@ -27,6 +27,7 @@ This project originated from Torrust-Tracker code originally developed by Mick v
 * [X] RtcTorrent implementation (as alternative/replacement for WebTorrent)
 * [X] Configurable LZ4/Zstd compression for RTC SDP data (lz4 default, enabled by default)
 * [X] Adding UDP receive method with recvmmsg or io_uring
+* [X] Batched UDP replies with sendmmsg (Linux)
 
 ## Implemented BEPs
 * [BEP 3](https://www.bittorrent.org/beps/bep_0003.html): The BitTorrent Protocol
@@ -73,6 +74,12 @@ sudo pacman -S base-devel curl
 # Build the project
 cargo build --release
 ```
+
+Optional cargo features:
+
+| Feature | Effect |
+|---------|--------|
+| `deadlock-detection` | Turns on parking_lot's deadlock detector and logs (and reports to Sentry) any deadlock it finds, every 30 seconds. It adds bookkeeping to every lock and unlock, so use it to debug a hang, not in production: `cargo build --release --features deadlock-detection` |
 
 ### Usage
 Run the code using `--help` argument for using in your environment:
@@ -250,6 +257,18 @@ UDP_0_SIMPLE_PROXY_PROTOCOL <true | false>
 UDP_0_RECEIVE_METHOD <auto | recvmmsg | io_uring | rio>
 UDP_0_PARSE_QUEUE_SIZE <UINT64>
 ```
+
+#### Threads and queues
+
+The defaults suit most trackers; these are the settings that decide how many threads run and how much memory is reserved up front.
+
+| Setting | Default | What it does |
+|---------|---------|--------------|
+| `tracker_config.peers_cleanup_threads` | `4` | Threads for the periodic peer-expiry pass over the 256 torrent shards. The pass is a background scan, so a few threads are enough; more only lock more shards at the same time. |
+| `udp_server.udp_threads` | `2` | Receive threads (and, on Linux, sockets with `SO_REUSEPORT`) per UDP listener. |
+| `udp_server.worker_threads` | CPU cores | Threads that parse requests and send replies per UDP listener. They sleep while there is nothing to do, so an idle tracker uses no CPU. |
+| `udp_server.receive_method` | `recvmmsg` | `recvmmsg` or `io_uring` on Linux (an unavailable io_uring falls back to `recvmmsg`), `rio` on Windows. Anything else, including Windows without RIO, receives one datagram per call. `auto` is an old name for `recvmmsg`. On Linux, replies are sent in batches with `sendmmsg` whichever is chosen. |
+| `udp_server.parse_queue_size` | `16384` | Packets waiting between the receive and worker threads, minimum 1024. Allocated up front at 312 bytes a slot: about 5 MB per UDP listener. A full queue drops new packets, so raise it only when the `udp_queue_len` statistic often reaches it. |
 
 #### Database commit chunk size
 
@@ -627,7 +646,7 @@ A user is written whenever it changes, by an announce or through the API, in the
 | `completed`  | u64  | Total completed downloads |
 | `active`     | u64  | `1` when the user may announce, `0` when disabled |
 | `updated`    | u64  | Unix time of the user's last announce |
-| `torrents`   | u64  | Torrents the user is seeding or leeching |
+| `torrents`   | u64  | Torrents the user is seeding or leeching, counted when the cache is written |
 
 `uploaded` and `downloaded` are credited when a client sends `stopped`, with that session's totals; `completed` when it sends `completed`.
 
@@ -652,12 +671,31 @@ GET tracker:u:7
 ### ChangeLog
 
 #### v4.2.26
-* Bumped versions: `actix-web` 4.18.1, `log` 0.4.35, `redis` 1.8.1, `sentry`/`sentry-actix` 0.49.5, `tokio` 1.54.1, `utoipa-swagger-ui` 10.0.2, `smallvec` 1.16.4, and the rest of `Cargo.lock`. `parking_lot` 0.12 → 0.13 is the breaking one: it removes `read_recursive()`, which every call site replaced with `read()` (none of them takes the same lock twice), and the `hardware-lock-elision` feature, and needs Rust 1.95, so the minimum Rust version is now 1.95.0. The Docker image builds on `rust:1.99-alpine3.24`.
+* Bumped versions: `actix-web` 4.25.1, `actix-cors` 0.7.5, `log` 0.4.35, `redis` 1.8.6, `sentry`/`sentry-actix` 0.49.6, `sqlx` 0.9.1, `tokio` 1.55.1, `toml` 1.2.3, `rustls` 0.23.49, `utoipa-swagger-ui` 10.0.2, `smallvec` 1.16.7, and the rest of `Cargo.lock`. Breaking ones: `actix-ws` 0.4 → 0.5 (no code changes), `lz4_flex` 0.14 → 1.0 (the size-prepended functions moved to `lz4_flex::block`; same format) and `windows-sys` 0.61 → 0.101. `smallvec` stays on 1.x: 2.0 needs Rust 1.100. rustls 0.23.48 deprecates its *ring* provider (no post-quantum key exchange); the tracker keeps *ring* for now. actix-web's `cookies` feature is off: nothing used it, and its `cookie` 0.16 has RUSTSEC-2026-0594. `parking_lot` 0.12 → 0.13 is the breaking one: it removes `read_recursive()`, which every call site replaced with `read()` (none of them takes the same lock twice), and the `hardware-lock-elision` feature, and needs Rust 1.95, so the minimum Rust version is now 1.95.0. The Docker image builds on `rust:1.99-alpine3.24`.
 * **UDP accepts `udp://host:port/announce/<user key>` when `users_enabled` is on and `keys_enabled` is off**, matching HTTP's `/<user key>/announce`. UDP used to read the user key only from the third path segment, so the URL needed a 40-character placeholder for an announce key that was not used (`/announce/<placeholder>/<user key>`); that form keeps working, and whenever there is a second segment the user key is read from it. With keys on, the format is unchanged: `/announce/<key>/<user key>`.
 * **Fixed user stats never being recorded over HTTP.** The HTTP announce checked the user key, then passed the key itself on as the user id. Users are stored under their id, so the lookup found nobody, and `uploaded`, `downloaded`, `completed` and `torrents_active` were never updated for HTTP announces. UDP was not affected.
 * **Users' totals are written to the cache** (Redis or Memcache) under `<prefix>u:<id>`, next to the torrent keys, so a website can read user stats without the SQL database. `<id>` is the user's uuid or numeric id; the fields are `uploaded`, `downloaded`, `completed`, `active`, `updated` and `torrents`. User keys do not expire and are deleted with the user. With a cache, user changes are queued and flushed even without a persistent users table. See "User stats" under Caching. The torrent keys are unchanged.
 * **`--import` writes users to the database only when the users table is persistent**, as it already did for torrents. Imported users also reach the cache.
 * **The last peer's `stopped` now credits the user.** When that `stopped` emptied a non-persistent torrent and the torrent was dropped, the session's `uploaded` and `downloaded` were dropped with it.
+* The API key `--create-config` generates is now 64 hex characters (32 random bytes, as before) instead of 43 URL-safe Base64 characters, and the `base64` dependency is gone. Existing keys are unaffected.
+* SQLite no longer sends a second, nested `load_torrents`/`save_torrents` Sentry transaction; the `db_load_torrents`/`db_save_torrents` transactions every engine sends are unchanged.
+* **`/api/stats` no longer has `timestamp_run_timeout` and `timestamp_run_console`.** Nothing ever set them, so they always read 0; they are gone from `src/openapi.json` too. The other fields are unchanged, but `whitelist_enabled`, `blacklist_enabled` and `keys_enabled` now come right after `started` in the JSON. The Prometheus `/metrics` output is unchanged.
+* **`--import` is stricter about malformed input.** A hash must be exactly 40 hex characters (a longer string used to be cut to its first 20 bytes), `active` must fit in 0–255, and `user_id` must be a number. Files written by `--export` import as before.
+* **One failing server no longer stops the others.** The API, HTTP(S) and cluster servers now run as one group in which each server stops on its own, where a server that ended with an error used to stop the rest of its group. They start accepting connections a few milliseconds later in the boot sequence, after the UDP and cluster setup.
+* Removed dependency features nothing used: `redis` `connection-manager`, and `parking_lot` `arc_lock` and `serde`.
+* Internal cleanup with no behaviour change: about 2,200 lines of duplicated or dead code merged or removed. Whitelist and blacklist share one list type, one set of API handlers and one database load/save; the stats counters come from one list; and the torrent count structs are now one. The SQL each engine sends is unchanged, except that the users statements now go through the same builders as torrents (on PostgreSQL the column names are quoted; on SQLite the columns are listed in a different order).
+* **An idle tracker no longer uses CPU.** The UDP parse workers checked their queue every 0.1–1 ms while it was empty, about 16,000 wakeups a second per UDP listener on a 16-core machine (3% of a core with no traffic). They now sleep until a receiver hands them packets.
+* **UDP replies are sent in batches** with `sendmmsg` on Linux, one system call per batch of up to 64 replies instead of one `sendto` each, from reused buffers instead of a new allocation per reply. Windows (RIO) and other platforms are unchanged.
+* **Less work under the shard lock per announce.** The peer snapshot now copies only what the response can use: peers of the client's address family, seeds only for a leecher, 73 in all, where it copied up to 73 from each of the four lists. A WebRTC announce copies none, as its response is built from the WebRTC lists.
+* **Less memory per torrent and per peer.** A torrent's IPv6 and WebRTC peer lists are created by the first such peer and dropped when they empty, taking a torrent from 360 to 144 bytes; with persistent torrents every one in the database is held in memory. A peer is 80 bytes instead of 112: its id is no longer stored twice, and its last-announce time takes 8 bytes instead of 16.
+* **Users: an announce no longer copies the user's whole torrent list.** With `users_enabled`, each announce copied the `torrents_active` map twice under the global users lock, only for the cache to read its length. The queued update carries the totals only, and the cache's `torrents` count is read from the live user when it is flushed. The users table is also split into 256 independently locked shards, like the torrents, so announces from different users no longer wait on one lock.
+* **Less contention between cores on a busy tracker.** The users' key index, the announce keys, the whitelist and blacklist, and the user-update queue are split into 256 shards like the torrents, and every shard (the torrent store's included) sits on its own cache line, where neighbouring shards' locks used to share one. The statistics counters are kept per thread and summed when read, instead of every request updating the same few cache lines; `/stats` and `/metrics` report the same numbers. The torrent and user update queues count their sequence numbers per shard instead of through one counter every core shared. A user's queued update is now taken while the user is still locked, so of two simultaneous announces the older copy can no longer overwrite the newer one before a flush.
+* **Each torrent has its own lock.** An announce used to take its shard's write lock, so one popular torrent held up every other torrent in the same 1/256th of the store. It now holds the shard's lock only for reading and locks just its own torrent; the shard is write-locked only to add or remove a torrent. The peer cleanup expires peers one torrent at a time under the read lock too, and write-locks a shard only to drop the torrents it emptied.
+* **Persistence: a torrent's queued counts are its latest state.** The counts were queued after the torrent's lock was released, so of two simultaneous announces the older snapshot could be the one written to the database and the cache (which the website reads peer counts from), until the torrent's next announce. They are now queued while the torrent is still locked, by announces, `stopped` and the cleanup alike.
+* **HTTP announces parse with about 3 allocations instead of about 20.** The query parser borrowed nothing: every key and value was copied. Keys and values now point into the request and are copied only when decoding changes them, which for an announce is the percent-encoded `info_hash` and `peer_id`. A test checks it against the old parser on 200,000 random query strings.
+* Heavy-use tests (`tests/load_tests.rs` and the concurrency tests in `tests/tracker_tests.rs`): many threads announcing, stopping, re-keying users and flushing to SQLite at once, checking afterwards that the statistics equal the swarms, the database equals memory and every index is consistent.
+* Fewer threads and less memory by default: `peers_cleanup_threads` defaults to 4 instead of 256, and `parse_queue_size` to 16384 slots (~5 MB per UDP listener) instead of 65536 (~20 MB). Each UDP listener also starts one runtime fewer: the receive loops run on the one `main` already builds for it. An existing `config.toml` keeps the values it sets.
+* parking_lot's deadlock detector is now opt-in (`cargo build --features deadlock-detection`); it added bookkeeping to every lock and unlock. The whitelist and blacklist use aHash instead of SipHash, a re-announce leaves the shared seed/peer counters alone when they do not change, and the UDP handlers borrow the tracker instead of cloning its `Arc` per packet.
 
 #### v4.2.25
 * **Fixed a whitelist with `persistent = false` not being loaded at startup (regression in v4.2.24).** v4.2.24 loaded a list only when its table was persistent, so a read-only whitelist, such as one pointed at the website's torrents table with `persistent = false`, came up empty. With `whitelist_enabled` on, every announce for a torrent not added over the API since the restart got `unknown info_hash`, and since those refusals are not counted as failures, the only sign was the seed and peer counts dropping. A list is loaded again whenever its mode is on, as before v4.2.24, and also when its table is persistent; `persistent = false` only stops it being written back.

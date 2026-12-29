@@ -45,11 +45,11 @@ impl CacheConnectorMemcache {
     }
 
     /// Split format: `"bt_seeds_ipv4:bt_seeds_ipv6:rtc_seeds:bt_peers_ipv4:bt_peers_ipv6:rtc_peers:completed"`
-    pub(crate) fn serialize_split(counts: &crate::cache::structs::torrent_peer_counts::TorrentPeerCounts) -> String {
+    pub(crate) fn serialize_split(counts: &crate::tracker::structs::torrent_counts::TorrentCounts) -> String {
         format!(
             "{}:{}:{}:{}:{}:{}:{}",
-            counts.bt_seeds_ipv4, counts.bt_seeds_ipv6, counts.rtc_seeds,
-            counts.bt_peers_ipv4, counts.bt_peers_ipv6, counts.rtc_peers,
+            counts.seeds_ipv4, counts.seeds_ipv6, counts.rtc_seeds,
+            counts.peers_ipv4, counts.peers_ipv6, counts.rtc_peers,
             counts.completed,
         )
     }

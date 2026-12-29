@@ -556,3 +556,77 @@ async fn test_rtc_offers_are_capped_by_numwant() {
     let body = test::read_body(test::call_service(&app, req).await).await;
     assert_eq!(body.windows(9).filter(|w| w == b"sdp_offer").count(), 2);
 }
+
+/// The query parser before it borrowed from the query string, kept as the reference the current
+/// one must match: every key and value owned, otherwise the same steps.
+fn reference_parse_query(query: &str) -> Result<std::collections::HashMap<String, Vec<Vec<u8>>>, String> {
+    use torrust_actix::security::security::{MAX_PERCENT_DECODED_SIZE, MAX_QUERY_STRING_LENGTH};
+    let mut queries: std::collections::HashMap<String, Vec<Vec<u8>>> = std::collections::HashMap::new();
+    if query.len() > MAX_QUERY_STRING_LENGTH {
+        return Err("too long".into());
+    }
+    for query_item in query.split('&') {
+        if query_item.is_empty() {
+            continue;
+        }
+        let (key_name_raw, value_data_raw) = query_item.split_once('=').unwrap_or((query_item, ""));
+        let key_name = if key_name_raw.contains('%') {
+            percent_encoding::percent_decode_str(key_name_raw).decode_utf8_lossy().to_lowercase()
+        } else {
+            key_name_raw.to_ascii_lowercase()
+        };
+        if key_name.is_empty() {
+            continue;
+        }
+        let value_data = if value_data_raw.contains('%') {
+            percent_encoding::percent_decode_str(value_data_raw).collect::<Vec<u8>>()
+        } else {
+            value_data_raw.as_bytes().to_vec()
+        };
+        if value_data.len() > MAX_PERCENT_DECODED_SIZE {
+            return Err("value too big".into());
+        }
+        queries.entry(key_name).or_default().push(value_data);
+    }
+    Ok(queries)
+}
+
+#[actix_web::test]
+async fn test_query_parser_matches_the_reference_on_random_input() {
+    // Random query strings built from the characters that matter to the parser: separators,
+    // escapes (valid, truncated and invalid), mixed case, multi-byte UTF-8 and repeated keys.
+    use rand::RngExt;
+    use torrust_actix::common::common::parse_query;
+    let pieces = ["&", "=", "%", "%2", "%41", "%e2%82%ac", "%ZZ", "%00", "%ff", "info_hash", "INFO_hash",
+        "peer_id", "Port", "a", "Z", "0", "9", "+", "€", "é", "-", "_", ".", "~", "%26", "%3D", "%25"];
+    let mut rng = rand::rng();
+    for round in 0..200_000 {
+        let len = rng.random_range(0..40);
+        let query: String = (0..len).map(|_| pieces[rng.random_range(0..pieces.len())]).collect();
+        let query = if round % 1000 == 0 { query.repeat(400) } else { query };
+        let expected = reference_parse_query(&query);
+        let actual = parse_query(Some(&query)).map(|map| {
+            map.into_iter()
+                .map(|(key, values)| (key.into_owned(), values.into_iter().map(|v| v.into_owned()).collect::<Vec<_>>()))
+                .collect::<std::collections::HashMap<_, _>>()
+        });
+        match (expected, actual) {
+            (Ok(expected), Ok(actual)) => assert_eq!(actual, expected, "query: {query:?}"),
+            (Err(_), Err(_)) => {}
+            (expected, actual) => panic!("query {query:?}: expected {expected:?}, got {actual:?}"),
+        }
+    }
+}
+
+#[actix_web::test]
+async fn test_a_plain_announce_query_is_parsed_without_copying() {
+    use std::borrow::Cow;
+    use torrust_actix::common::common::parse_query;
+    let query = "info_hash=%12%34abcdefghijklmnopqr&peer_id=-TR3000-abcdefghijkl&port=6881&uploaded=0&downloaded=0&left=0&event=started&compact=1";
+    let map = parse_query(Some(query)).unwrap();
+    assert!(map.keys().all(|key| matches!(key, Cow::Borrowed(_))));
+    let copied: Vec<_> = map.iter().filter(|(_, v)| matches!(v[0], Cow::Owned(_))).map(|(k, _)| k.as_ref()).collect();
+    assert_eq!(copied, ["info_hash"], "only the escaped value is decoded into a copy");
+    assert_eq!(&*map["info_hash"][0], b"\x12\x34abcdefghijklmnopqr");
+    assert_eq!(&*map["port"][0], b"6881");
+}

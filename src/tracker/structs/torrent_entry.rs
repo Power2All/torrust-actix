@@ -1,3 +1,4 @@
+use crate::tracker::structs::torrent_entry_extra::TorrentEntryExtra;
 use crate::tracker::types::peer_map::PeerMap;
 use serde::Serialize;
 use std::time::Instant;
@@ -19,21 +20,13 @@ pub struct TorrentEntry {
     /// IPv4 seeders (peers with `left == 0`).
     #[serde(skip_serializing)]
     pub seeds: PeerMap,
-    /// IPv6 seeders.
-    #[serde(skip_serializing)]
-    pub seeds_ipv6: PeerMap,
     /// IPv4 leechers (peers still downloading).
     #[serde(skip_serializing)]
     pub peers: PeerMap,
-    /// IPv6 leechers.
+    /// The IPv6 and WebRTC maps, `None` until the first such peer; read them through
+    /// [`seeds_ipv6`](Self::seeds_ipv6) and the like, which stand in an empty map for a missing one.
     #[serde(skip_serializing)]
-    pub peers_ipv6: PeerMap,
-    /// WebRTC seeders.
-    #[serde(skip_serializing)]
-    pub rtc_seeds: PeerMap,
-    /// WebRTC leechers.
-    #[serde(skip_serializing)]
-    pub rtc_peers: PeerMap,
+    pub extra: Option<Box<TorrentEntryExtra>>,
     /// Total number of times this torrent has been fully downloaded.
     pub completed: u64,
     /// Monotonic timestamp of the last announce that modified this entry.

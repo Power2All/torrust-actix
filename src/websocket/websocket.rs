@@ -1,5 +1,13 @@
-use crate::common::common::parse_query;
-use crate::http::http::http_announce_peers;
+use crate::common::common::{
+    load_tls,
+    parse_query
+};
+use crate::common::types::QueryMap;
+use crate::http::http::{
+    bencode_failure,
+    http_announce_peers,
+    http_announce_rtc
+};
 use crate::config::enums::cluster_encoding::ClusterEncoding;
 use crate::stats::enums::stats_event::StatsEvent;
 use crate::tracker::structs::torrent_tracker::TorrentTracker;
@@ -15,7 +23,6 @@ use crate::websocket::types::SlaveSenderChannel;
 use bip_bencode::{
     ben_bytes,
     ben_int,
-    ben_list,
     ben_map,
     BMutAccess
 };
@@ -87,94 +94,50 @@ pub async fn process_cluster_request(
     }
 }
 
+/// Decodes the query string a slave forwarded. `Err` is the answer to send instead: a cluster
+/// error when it is not UTF-8, a bencoded failure when it does not parse.
+fn cluster_query(request: &ClusterRequest) -> Result<QueryMap<'_>, ClusterResponse> {
+    let query_string = std::str::from_utf8(&request.payload)
+        .map_err(|e| ClusterResponse::error(request.request_id, format!("Invalid query string encoding: {e}")))?;
+    parse_query(Some(query_string)).map_err(|e| cluster_failure(request, &e.to_string()))
+}
+
+/// A bencoded `failure reason` answer to a forwarded request; it reaches the client as is.
+fn cluster_failure(request: &ClusterRequest, reason: &str) -> ClusterResponse {
+    ClusterResponse::success(request.request_id, bencode_failure(reason))
+}
+
 /// Master-side announce processing for a request forwarded by a slave.
 ///
 /// Parses the forwarded query string, applies whitelist/blacklist rules, updates the swarm
 /// and returns the bencoded announce response as a [`ClusterResponse`].
 pub async fn process_announce(tracker: &Arc<TorrentTracker>, request: &ClusterRequest) -> ClusterResponse {
-    let query_string = match String::from_utf8(request.payload.clone()) {
-        Ok(s) => s,
-        Err(e) => {
-            return ClusterResponse::error(
-                request.request_id,
-                format!("Invalid query string encoding: {e}"),
-            );
-        }
-    };
-    let query_map = match parse_query(Some(&query_string)) {
+    let query_map = match cluster_query(request) {
         Ok(map) => map,
-        Err(e) => {
-            let error_response = ben_map! {
-                "failure reason" => ben_bytes!(e.to_string())
-            }.encode();
-            return ClusterResponse::success(request.request_id, error_response);
-        }
+        Err(response) => return response,
     };
     let announce = match tracker.validate_announce(request.client_ip, query_map).await {
         Ok(result) => result,
-        Err(e) => {
-            let error_response = ben_map! {
-                "failure reason" => ben_bytes!(e.to_string())
-            }.encode();
-            return ClusterResponse::success(request.request_id, error_response);
-        }
+        Err(e) => return cluster_failure(request, &e.to_string()),
     };
     let tracker_config = &tracker.config.tracker_config;
-    if tracker_config.whitelist_enabled && !tracker.check_whitelist(announce.info_hash) {
-        let error_response = ben_map! {
-            "failure reason" => ben_bytes!("unknown info_hash")
-        }.encode();
-        return ClusterResponse::success(request.request_id, error_response);
+    if tracker_config.whitelist_enabled && !tracker.whitelist.check(announce.info_hash) {
+        return cluster_failure(request, "unknown info_hash");
     }
-    if tracker_config.blacklist_enabled && tracker.check_blacklist(announce.info_hash) {
-        let error_response = ben_map! {
-            "failure reason" => ben_bytes!("forbidden info_hash")
-        }.encode();
-        return ClusterResponse::success(request.request_id, error_response);
+    if tracker_config.blacklist_enabled && tracker.blacklist.check(announce.info_hash) {
+        return cluster_failure(request, "forbidden info_hash");
     }
     let torrent_entry = match tracker.handle_announce(&announce, None).await {
         Ok(result) => result,
-        Err(e) => {
-            let error_response = ben_map! {
-                "failure reason" => ben_bytes!(e.to_string())
-            }.encode();
-            return ClusterResponse::success(request.request_id, error_response);
-        }
+        Err(e) => return cluster_failure(request, &e.to_string()),
     };
     if announce.rtctorrent.unwrap_or(false) {
         let rtc_interval = tracker_config.rtc_interval as i64;
         // Counts come from `counts`, never from the peer maps: those are bounded copies.
         let seeds_count  = torrent_entry.counts.rtc_seeds as i64;
         let peers_count  = torrent_entry.counts.rtc_peers as i64;
-        let completed_count = torrent_entry.completed as i64;
-        let mut rtc_peers_list = ben_list!();
-        {
-            let rtc_peers_list_mut = rtc_peers_list.list_mut().unwrap();
-            // Capped by `numwant` (1..=72) like a BitTorrent peer list: up to 128 offers of up to
-            // 8 KiB each went out to every leecher, while the client dials at most 8 per round.
-            for (peer_id, peer) in &torrent_entry.rtc_seeds {
-                if rtc_peers_list_mut.len() >= announce.numwant as usize { break; }
-                if *peer_id == announce.peer_id { continue; }
-                if let Some(offer) = peer.rtc_sdp_offer()
-                    && !offer.is_empty() {
-                    rtc_peers_list_mut.push(ben_map! {
-                        "peer_id"   => ben_bytes!(peer_id.0.to_vec()),
-                        "sdp_offer" => ben_bytes!(offer.into_bytes())
-                    });
-                }
-            }
-        }
-        let pending_answers = tracker.take_rtc_pending_answers(announce.info_hash, announce.peer_id);
-        let mut rtc_answers_list = ben_list!();
-        {
-            let rtc_answers_list_mut = rtc_answers_list.list_mut().unwrap();
-            for (answerer_peer_id, sdp_answer) in &pending_answers {
-                rtc_answers_list_mut.push(ben_map! {
-                    "peer_id"    => ben_bytes!(answerer_peer_id.0.to_vec()),
-                    "sdp_answer" => ben_bytes!(sdp_answer.as_bytes().to_vec())
-                });
-            }
-        }
+        let completed_count = torrent_entry.counts.completed as i64;
+        let (rtc_peers_list, rtc_answers_list) = http_announce_rtc(tracker, &torrent_entry, &announce);
         let response_bytes = ben_map! {
             "interval"     => ben_int!(tracker_config.request_interval as i64),
             "min interval" => ben_int!(tracker_config.request_interval_minimum as i64),
@@ -194,7 +157,7 @@ pub async fn process_announce(tracker: &Arc<TorrentTracker>, request: &ClusterRe
         "min interval" => ben_int!(tracker_config.request_interval_minimum as i64),
         "complete" => ben_int!(torrent_entry.counts.total_seeds() as i64),
         "incomplete" => ben_int!(torrent_entry.counts.total_peers() as i64),
-        "downloaded" => ben_int!(torrent_entry.completed as i64),
+        "downloaded" => ben_int!(torrent_entry.counts.completed as i64),
         peers_key => peers
     }.encode();
     ClusterResponse::success(request.request_id, response_bytes)
@@ -203,42 +166,23 @@ pub async fn process_announce(tracker: &Arc<TorrentTracker>, request: &ClusterRe
 /// Master-side scrape processing for a request forwarded by a slave; returns the bencoded
 /// `files` dictionary as a [`ClusterResponse`].
 pub async fn process_scrape(tracker: &Arc<TorrentTracker>, request: &ClusterRequest) -> ClusterResponse {
-    let query_string = match String::from_utf8(request.payload.clone()) {
-        Ok(s) => s,
-        Err(e) => {
-            return ClusterResponse::error(
-                request.request_id,
-                format!("Invalid query string encoding: {e}"),
-            );
-        }
-    };
-    let query_map = match parse_query(Some(&query_string)) {
+    let query_map = match cluster_query(request) {
         Ok(map) => map,
-        Err(e) => {
-            let error_response = ben_map! {
-                "failure reason" => ben_bytes!(e.to_string())
-            }.encode();
-            return ClusterResponse::success(request.request_id, error_response);
-        }
+        Err(response) => return response,
     };
     let scrape = match tracker.validate_scrape(query_map).await {
         Ok(result) => result,
-        Err(e) => {
-            let error_response = ben_map! {
-                "failure reason" => ben_bytes!(e.to_string())
-            }.encode();
-            return ClusterResponse::success(request.request_id, error_response);
-        }
+        Err(e) => return cluster_failure(request, &e.to_string()),
     };
     let tracker_config = &tracker.config.tracker_config;
     let data_scrape = tracker.handle_scrape(tracker.clone(), &scrape).await;
     let mut files_map = ben_map!();
     let files_map_mut = files_map.dict_mut().unwrap();
     for (info_hash, counts) in &data_scrape {
-        if tracker_config.whitelist_enabled && !tracker.check_whitelist(*info_hash) {
+        if tracker_config.whitelist_enabled && !tracker.whitelist.check(*info_hash) {
             continue;
         }
-        if tracker_config.blacklist_enabled && tracker.check_blacklist(*info_hash) {
+        if tracker_config.blacklist_enabled && tracker.blacklist.check(*info_hash) {
             continue;
         }
         files_map_mut.insert(
@@ -263,7 +207,7 @@ pub async fn process_udp_packet(tracker: &Arc<TorrentTracker>, request: &Cluster
     let Some(response) = UdpServer::handle_packet(
         remote_addr,
         &request.payload,
-        tracker.clone(),
+        tracker,
         false,
     ).await else {
         // Nothing to send back: the slave then sends no datagram either.
@@ -291,7 +235,6 @@ pub async fn websocket_master_service(
         HttpServer
     };
     use crate::ssl::enums::server_identifier::ServerIdentifier;
-    use crate::ssl::structs::dynamic_certificate_resolver::DynamicCertificateResolver;
     use log::error;
     use std::process::exit;
     use std::time::Duration;
@@ -305,18 +248,14 @@ pub async fn websocket_master_service(
         master_id,
     });
     let cluster = &config.tracker_config;
-    let tls_config = cluster.cluster_ssl.then(|| {
-        info!("[WEBSOCKET MASTER] Starting WSS server on {addr}");
-        if cluster.cluster_ssl_key.is_empty() || cluster.cluster_ssl_cert.is_empty() {
-            error!("[WEBSOCKET MASTER] No SSL key or SSL certificate given, exiting...");
-            exit(1);
-        }
-        // Served through the certificate store like the HTTP and API listeners, so
-        // `POST /api/certificate/reload` also renews the cluster certificate without a restart.
-        let server_id = ServerIdentifier::WebSocketMaster(addr.to_string());
-        DynamicCertificateResolver::server_config(&tracker.certificate_store, server_id, &cluster.cluster_ssl_cert, &cluster.cluster_ssl_key)
-            .unwrap_or_else(|e| panic!("[WEBSOCKET MASTER] Failed to load SSL certificate: {e}"))
-    });
+    let tls_config = cluster.cluster_ssl.then(|| load_tls(
+        "WEBSOCKET MASTER",
+        &format!("Starting WSS server on {addr}"),
+        &tracker.certificate_store,
+        ServerIdentifier::WebSocketMaster(addr.to_string()),
+        &cluster.cluster_ssl_cert,
+        &cluster.cluster_ssl_key
+    ));
     if tls_config.is_none() {
         info!("[WEBSOCKET MASTER] Starting WS server on {addr}");
     }
@@ -371,37 +310,39 @@ pub async fn websocket_handler(
 }
 
 pub static SLAVE_CLIENT: std::sync::LazyLock<parking_lot::RwLock<SlaveClientState>> =
-    std::sync::LazyLock::new(|| parking_lot::RwLock::new(SlaveClientState::new()));
+    std::sync::LazyLock::new(|| parking_lot::RwLock::new(SlaveClientState::default()));
 
 pub static SLAVE_SENDER: std::sync::LazyLock<SlaveSenderChannel> =
     std::sync::LazyLock::new(|| parking_lot::RwLock::new(None));
 
-/// Sends a [`ClusterRequest`] to the master and awaits the matching response.
+/// Assigns a request id, sends a client request (announce, scrape or raw UDP packet) to the
+/// cluster master and awaits the matching response.
 ///
 /// # Errors
 ///
-/// Returns a [`ForwardError`] when not connected, the request times out, or encoding fails.
-pub async fn send_request(
+/// Returns a [`ForwardError`] when not connected, the request times out, encoding fails or the
+/// master answers with an error.
+pub async fn forward_request(
     tracker: &Arc<TorrentTracker>,
-    request: ClusterRequest,
+    protocol: crate::websocket::enums::protocol_type::ProtocolType,
+    request_type: RequestType,
+    client_ip: IpAddr,
+    client_port: u16,
+    payload: Vec<u8>,
 ) -> Result<ClusterResponse, ForwardError> {
-    let (connected, encoding) = {
-        let state = SLAVE_CLIENT.read();
-        (state.connected, state.encoding.clone())
+    let (request_id, encoding) = {
+        let mut state = SLAVE_CLIENT.write();
+        (state.next_request_id(), state.encoding.clone())
     };
-    if !connected {
+    let Some(encoding) = encoding else {
         return Err(ForwardError::NotConnected);
-    }
-    let encoding = match encoding {
-        Some(e) => e,
-        None => return Err(ForwardError::NotConnected),
     };
+    let request = ClusterRequest::new(request_id, protocol, request_type, client_ip, client_port, payload);
     let encoded = match encode(&encoding, &request) {
         Ok(data) => data,
         Err(e) => return Err(ForwardError::EncodingError(e.to_string())),
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let request_id = request.request_id;
     {
         let mut state = SLAVE_CLIENT.write();
         state.pending_requests.insert(request_id, tx);
@@ -481,7 +422,6 @@ pub async fn start_slave_client(tracker: Arc<TorrentTracker>) {
         }
         {
             let mut state = SLAVE_CLIENT.write();
-            state.connected = false;
             state.encoding = None;
             for (_, sender) in state.pending_requests.drain() {
                 let _ = sender.send(ClusterResponse::error(0, "Connection lost".to_string()));
@@ -555,7 +495,6 @@ async fn connect_to_master(
     tracker.update_stats(StatsEvent::WsConnectionsActive, 1);
     {
         let mut state = SLAVE_CLIENT.write();
-        state.connected = true;
         state.encoding = Some(encoding.clone());
     }
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
@@ -618,35 +557,6 @@ fn handle_response(encoding: &ClusterEncoding, data: &[u8]) {
     }
 }
 
-/// Assigns a request id and forwards a client request (announce, scrape or raw UDP packet)
-/// to the cluster master.
-///
-/// # Errors
-///
-/// Returns a [`ForwardError`] when the master is unreachable or the request fails.
-pub async fn forward_request(
-    tracker: &Arc<TorrentTracker>,
-    protocol: crate::websocket::enums::protocol_type::ProtocolType,
-    request_type: RequestType,
-    client_ip: IpAddr,
-    client_port: u16,
-    payload: Vec<u8>,
-) -> Result<ClusterResponse, ForwardError> {
-    let request_id = {
-        let mut state = SLAVE_CLIENT.write();
-        state.next_request_id()
-    };
-    let request = ClusterRequest::new(
-        request_id,
-        protocol,
-        request_type,
-        client_ip,
-        client_port,
-        payload,
-    );
-    send_request(tracker, request).await
-}
-
 /// Builds the bencoded `failure reason` body sent to BitTorrent clients when cluster
 /// forwarding fails.
 pub fn create_cluster_error_response(error: &ForwardError) -> Vec<u8> {
@@ -657,5 +567,5 @@ pub fn create_cluster_error_response(error: &ForwardError) -> Vec<u8> {
         ForwardError::ConnectionLost => "Cluster connection lost",
         ForwardError::EncodingError(_) => "Cluster encoding error",
     };
-    format!("d14:failure reason{}:{}e", message.len(), message).into_bytes()
+    bencode_failure(message)
 }

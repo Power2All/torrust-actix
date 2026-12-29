@@ -11,6 +11,14 @@ mod security_tests {
     }
 
     #[test]
+    fn test_generated_api_key_is_hex_and_strong() {
+        let key = generate_secure_api_key();
+        assert_eq!(key.len(), 64);
+        assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(validate_api_key_strength(&key));
+    }
+
+    #[test]
     fn test_api_key_strength_valid() {
         assert!(validate_api_key_strength("ThisIsAVeryStrongKey123!@#abcXYZ456"));
         assert!(validate_api_key_strength("abc123DEF456ghi789JKLmnopqrsTUV1234!"));

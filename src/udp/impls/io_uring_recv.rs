@@ -136,6 +136,10 @@ pub fn run(socket: Arc<UdpSocket>, parse_pool: Arc<ParsePool>, rx: tokio::sync::
             }
         }
 
+        if !completed.is_empty() {
+            parse_pool.notify.notify_one();
+        }
+
         let slots_to_resubmit: Vec<usize> = completed.iter().map(|&(slot, _)| slot).filter(|&slot| slot < IN_FLIGHT).collect();
         if !slots_to_resubmit.is_empty()
             && let Err(e) = submit_slots(&mut ring, slots, slots_to_resubmit, fd) {

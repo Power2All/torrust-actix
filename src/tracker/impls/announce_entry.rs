@@ -10,7 +10,6 @@ use crate::tracker::structs::torrent_counts::TorrentCounts;
 use crate::tracker::structs::torrent_entry::TorrentEntry;
 use crate::tracker::structs::torrent_peer::TorrentPeer;
 use crate::tracker::types::peer_map::PeerMap;
-use std::time::Instant;
 
 impl AnnounceEntry {
     /// Builds an announce snapshot from a live [`TorrentEntry`], copying only the maps `include`
@@ -21,43 +20,45 @@ impl AnnounceEntry {
     /// response reads, and the half the caller will not look at is skipped entirely. `counts`
     /// always carries the exact full-swarm totals.
     pub fn from_entry(entry: &TorrentEntry, include: SnapshotMaps) -> Self {
-        let bt = matches!(include, SnapshotMaps::Bt | SnapshotMaps::Both);
-        let rtc = matches!(include, SnapshotMaps::Rtc | SnapshotMaps::Both);
-        AnnounceEntry {
-            seeds: if bt { bounded_response_peers(&entry.seeds) } else { Vec::new() },
-            seeds_ipv6: if bt { bounded_response_peers(&entry.seeds_ipv6) } else { Vec::new() },
-            peers: if bt { bounded_response_peers(&entry.peers) } else { Vec::new() },
-            peers_ipv6: if bt { bounded_response_peers(&entry.peers_ipv6) } else { Vec::new() },
-            rtc_seeds: if rtc { bounded_clone(&entry.rtc_seeds) } else { PeerMap::default() },
-            rtc_peers: if rtc { bounded_clone(&entry.rtc_peers) } else { PeerMap::default() },
-            completed: entry.completed,
-            updated: entry.updated,
-            counts: TorrentCounts::from_entry(entry),
+        let mut snapshot = AnnounceEntry { counts: TorrentCounts::from(entry), ..AnnounceEntry::default() };
+        match include {
+            SnapshotMaps::Bt { ipv6, seeds } => {
+                let (seed_map, peer_map, seed_out, peer_out) = if ipv6 {
+                    (entry.seeds_ipv6(), entry.peers_ipv6(), &mut snapshot.seeds_ipv6, &mut snapshot.peers_ipv6)
+                } else {
+                    (&entry.seeds, &entry.peers, &mut snapshot.seeds, &mut snapshot.peers)
+                };
+                // A response takes seeds first, so leechers only fill what the seeds left. The
+                // client itself, which the response skips, is a leecher whenever seeds are sent,
+                // so one spare slot still covers it.
+                if seeds {
+                    *seed_out = bounded_response_peers(seed_map, SNAPSHOT_PEER_CAP);
+                }
+                *peer_out = bounded_response_peers(peer_map, SNAPSHOT_PEER_CAP - seed_out.len());
+            }
+            SnapshotMaps::Counts => {}
+            SnapshotMaps::Rtc => {
+                snapshot.rtc_seeds = bounded_clone(entry.rtc_seeds());
+                snapshot.rtc_peers = bounded_clone(entry.rtc_peers());
+            }
+            SnapshotMaps::Both => {
+                snapshot.seeds = bounded_response_peers(&entry.seeds, SNAPSHOT_PEER_CAP);
+                snapshot.seeds_ipv6 = bounded_response_peers(entry.seeds_ipv6(), SNAPSHOT_PEER_CAP);
+                snapshot.peers = bounded_response_peers(&entry.peers, SNAPSHOT_PEER_CAP);
+                snapshot.peers_ipv6 = bounded_response_peers(entry.peers_ipv6(), SNAPSHOT_PEER_CAP);
+                snapshot.rtc_seeds = bounded_clone(entry.rtc_seeds());
+                snapshot.rtc_peers = bounded_clone(entry.rtc_peers());
+            }
         }
+        snapshot
     }
 }
 
-impl Default for AnnounceEntry {
-    fn default() -> Self {
-        AnnounceEntry {
-            seeds: Vec::new(),
-            seeds_ipv6: Vec::new(),
-            peers: Vec::new(),
-            peers_ipv6: Vec::new(),
-            rtc_seeds: PeerMap::default(),
-            rtc_peers: PeerMap::default(),
-            completed: 0,
-            updated: Instant::now(),
-            counts: TorrentCounts::default(),
-        }
-    }
-}
-
-/// Copies at most `SNAPSHOT_PEER_CAP` peers out of a BitTorrent peer map, keeping only the id and
-/// address a response reads. One exact-size allocation and no hashing, unlike cloning the map.
+/// Copies at most `cap` peers out of a BitTorrent peer map, keeping only the id and address a
+/// response reads. One exact-size allocation and no hashing, unlike cloning the map.
 #[inline]
-fn bounded_response_peers(map: &PeerMap) -> Vec<ResponsePeer> {
-    wrapped(map, SNAPSHOT_PEER_CAP)
+fn bounded_response_peers(map: &PeerMap, cap: usize) -> Vec<ResponsePeer> {
+    wrapped(map, cap)
         .map(|(peer_id, peer)| ResponsePeer { peer_id: *peer_id, peer_addr: peer.peer_addr })
         .collect()
 }

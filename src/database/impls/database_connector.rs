@@ -7,7 +7,7 @@ use crate::database::structs::database_connector_pgsql::DatabaseConnectorPgSQL;
 use crate::database::structs::database_connector_sqlite::DatabaseConnectorSQLite;
 use crate::tracker::enums::updates_action::UpdatesAction;
 use crate::tracker::structs::info_hash::InfoHash;
-use crate::tracker::structs::torrent_update_data::TorrentUpdateData;
+use crate::tracker::structs::torrent_counts::TorrentCounts;
 use crate::tracker::structs::torrent_tracker::TorrentTracker;
 use crate::tracker::structs::user_entry_item::UserEntryItem;
 use crate::tracker::structs::user_id::UserId;
@@ -38,10 +38,9 @@ fn is_transient(e: &Error) -> bool {
 
 /// Runs a database operation, retrying it once on a dropped connection.
 ///
-/// Also the single place every failure is logged: the engine backends propagate
-/// `self.pool.begin()` and `commit_chunk()` failures with a bare `?`, so before
-/// this a flush could fail completely silently and the only trace was the
-/// caller's "Unable to sync N torrents".
+/// Also the single place every failure is logged: the engine backends' `save_*`
+/// functions propagate every failure with a bare `?`, so a function called
+/// without this macro has to log its own (see `reset_seeds_peers`).
 ///
 /// Engine-agnostic on purpose — MySQL, PostgreSQL and SQLite all route through
 /// here, so none of them can take down its sync task with a connection error.
@@ -169,7 +168,7 @@ impl DatabaseConnector {
     /// `Error::RowNotFound` when no backend is initialised for the configured engine.
     pub async fn load_whitelist(&self, tracker: Arc<TorrentTracker>) -> Result<u64, Error>
     {
-        dispatch!(self, load_whitelist, tracker)
+        dispatch!(self, load_hash_list, &tracker.config.database_structure.whitelist, &tracker.whitelist, "whitelisted")
     }
 
     /// Loads the persisted blacklist into the tracker; returns the number of entries.
@@ -180,7 +179,7 @@ impl DatabaseConnector {
     /// `Error::RowNotFound` when no backend is initialised for the configured engine.
     pub async fn load_blacklist(&self, tracker: Arc<TorrentTracker>) -> Result<u64, Error>
     {
-        dispatch!(self, load_blacklist, tracker)
+        dispatch!(self, load_hash_list, &tracker.config.database_structure.blacklist, &tracker.blacklist, "blacklisted")
     }
 
     /// Loads the persisted announce keys into the tracker; returns the number of entries.
@@ -213,7 +212,7 @@ impl DatabaseConnector {
     /// `Error::RowNotFound` when no backend is initialised for the configured engine.
     pub async fn save_whitelist(&self, tracker: Arc<TorrentTracker>, whitelists: Vec<(InfoHash, UpdatesAction)>) -> Result<u64, Error>
     {
-        with_retry!("save_whitelist", dispatch!(self, save_whitelist, tracker.clone(), whitelists.clone()))
+        with_retry!("save_whitelist", dispatch!(self, save_hash_list, &tracker.config.database_structure.whitelist, tracker.config.database.remove_action, &whitelists, "whitelisted"))
     }
 
     /// Persists blacklist additions/removals; returns the number of rows written.
@@ -224,7 +223,7 @@ impl DatabaseConnector {
     /// `Error::RowNotFound` when no backend is initialised for the configured engine.
     pub async fn save_blacklist(&self, tracker: Arc<TorrentTracker>, blacklists: Vec<(InfoHash, UpdatesAction)>) -> Result<u64, Error>
     {
-        with_retry!("save_blacklist", dispatch!(self, save_blacklist, tracker.clone(), blacklists.clone()))
+        with_retry!("save_blacklist", dispatch!(self, save_hash_list, &tracker.config.database_structure.blacklist, tracker.config.database.remove_action, &blacklists, "blacklisted"))
     }
 
     /// Persists announce-key additions/removals with their expiry timestamps.
@@ -245,7 +244,7 @@ impl DatabaseConnector {
     ///
     /// Returns the underlying `sqlx` error when the database operation fails, or
     /// `Error::RowNotFound` when no backend is initialised for the configured engine.
-    pub async fn save_torrents(&self, tracker: Arc<TorrentTracker>, torrents: &BTreeMap<InfoHash, (TorrentUpdateData, UpdatesAction)>) -> Result<(), Error>
+    pub async fn save_torrents(&self, tracker: Arc<TorrentTracker>, torrents: &BTreeMap<InfoHash, (TorrentCounts, UpdatesAction)>) -> Result<(), Error>
     {
         let transaction = crate::utils::sentry_tracing::start_trace_transaction("db_save_torrents", "database");
         let result: Result<(), Error> = with_retry!("save_torrents", dispatch!(self, save_torrents, tracker.clone(), torrents));

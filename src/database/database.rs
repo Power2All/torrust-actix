@@ -172,60 +172,52 @@ pub fn build_select_hash_query(
     )
 }
 
-/// Builds an upsert statement for a torrent row keyed by info-hash, inserting
-/// `value_columns` and updating `update_columns` on conflict.
-pub fn build_upsert_torrent_query(
+/// Builds an upsert statement for the row keyed by `key_column`, inserting `key_value` and
+/// `value_columns` and updating `update_columns` on conflict. Values are SQL text as sent: a
+/// literal from [`format_hash_value`], a number, or a bind placeholder.
+pub fn build_upsert_query(
     engine: DatabaseDrivers,
     table_name: &str,
-    column_infohash: &str,
+    key_column: &str,
     value_columns: &[(&str, &str)],
     update_columns: &[&str],
-    hash_value: &str,
-    is_binary: bool,
+    key_value: &str,
 ) -> String {
-    let quoted_table = quote_identifier(engine, table_name);
-    let quoted_infohash = quote_identifier(engine, column_infohash);
-    let hash_val = format_hash_value(engine, hash_value, is_binary);
-    let mut col_names = vec![quoted_infohash.clone()];
-    let mut col_values = vec![hash_val];
+    let mut col_names = vec![quote_identifier(engine, key_column)];
+    let mut col_values = vec![key_value];
     for (col, val) in value_columns {
         col_names.push(quote_identifier(engine, col));
-        col_values.push(val.to_string());
+        col_values.push(val);
     }
-    let conflict = upsert_conflict_clause(engine, column_infohash, update_columns);
     format!(
         "INSERT INTO {} ({}) VALUES ({}) {}",
-        quoted_table,
+        quote_identifier(engine, table_name),
         col_names.join(", "),
         col_values.join(", "),
-        conflict
+        upsert_conflict_clause(engine, key_column, update_columns)
     )
 }
 
-/// Builds an `UPDATE .. WHERE infohash = value` statement that ignores conflicts.
-pub fn build_update_ignore_torrent_query(
+/// Builds an `UPDATE .. WHERE key_column = key_value` statement that ignores conflicts.
+/// Values are SQL text, as for [`build_upsert_query`].
+pub fn build_update_ignore_query(
     engine: DatabaseDrivers,
     table_name: &str,
-    column_infohash: &str,
+    key_column: &str,
     set_columns: &[(&str, &str)],
-    hash_value: &str,
-    is_binary: bool,
+    key_value: &str,
 ) -> String {
-    let quoted_table = quote_identifier(engine, table_name);
-    let quoted_infohash = quote_identifier(engine, column_infohash);
-    let hash_val = format_hash_value(engine, hash_value, is_binary);
-    let prefix = update_ignore_prefix(engine);
     let sets: Vec<String> = set_columns
         .iter()
         .map(|(col, val)| format!("{}={}", quote_identifier(engine, col), val))
         .collect();
     format!(
         "{} {} SET {} WHERE {}={}",
-        prefix,
-        quoted_table,
+        update_ignore_prefix(engine),
+        quote_identifier(engine, table_name),
         sets.join(", "),
-        quoted_infohash,
-        hash_val
+        quote_identifier(engine, key_column),
+        key_value
     )
 }
 

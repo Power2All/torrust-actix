@@ -32,6 +32,7 @@ pub struct UserEntryItem {
     /// Whether this user account is enabled (`1`) or disabled (`0`).
     pub active: u8,
     /// Torrents the user is currently seeding or leeching, mapped to their
-    /// last-announce timestamp.
+    /// last-announce timestamp. Not read back by `--import`, which starts every user with none.
+    #[serde(skip_deserializing)]
     pub torrents_active: BTreeMap<InfoHash, u64>
 }

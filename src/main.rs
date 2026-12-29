@@ -1,10 +1,15 @@
 use clap::Parser;
-use futures_util::future::try_join_all;
+use futures_util::future::{
+    join_all,
+    try_join_all,
+    BoxFuture
+};
+use futures_util::FutureExt;
 use log::{
     error,
-    info,
-    warn
+    info
 };
+#[cfg(feature = "deadlock-detection")]
 use parking_lot::deadlock;
 use sentry::ClientInitGuard;
 use std::mem;
@@ -38,6 +43,7 @@ use torrust_actix::websocket::websocket::{
 
 fn main() -> std::io::Result<()>
 {
+    #[allow(deprecated)] // ponytail: rustls 0.23.48 deprecated ring (no post-quantum key exchange); moving to aws-lc-rs drops this
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("Failed to install ring CryptoProvider");
@@ -54,7 +60,6 @@ fn main() -> std::io::Result<()>
         config.tracker_config.rtc_compression_level,
     );
 
-    #[warn(unused_variables)]
     let _sentry_guard: ClientInitGuard;
     if config.sentry_config.enabled {
         // sentry 0.49 made ClientOptions #[non_exhaustive] (no struct literal) and replaced the
@@ -115,7 +120,11 @@ fn main() -> std::io::Result<()>
             let tokio_core = Builder::new_multi_thread().thread_name("core").worker_threads(9).enable_all().build()?;
             let tokio_shutdown = Shutdown::listen();
 
+            // Only with `--features deadlock-detection`: the detector adds bookkeeping to every
+            // lock and unlock, which a production build should not pay for.
+            #[cfg(feature = "deadlock-detection")]
             let deadlocks_handler = tokio_shutdown.clone();
+            #[cfg(feature = "deadlock-detection")]
             tokio_core.spawn(async move {
                 info!("[BOOT] Starting thread for deadlocks...");
                 let mut interval = tokio::time::interval(Duration::from_secs(30));
@@ -143,78 +152,29 @@ fn main() -> std::io::Result<()>
                 }
             });
 
-            let mut api_futures = Vec::new();
-            let mut apis_futures = Vec::new();
+            // Every API, HTTP(S) tracker and cluster WebSocket server, driven by one task. `join_all`,
+            // not `try_join_all`: one server stopping with an error must not cancel the others.
+            let mut server_handles = Vec::new();
+            let mut server_futures: Vec<BoxFuture<'static, std::io::Result<()>>> = Vec::new();
 
             for api_server_object in &config.api_server {
                 if api_server_object.enabled {
                     http_check_host_and_port_used(&api_server_object.bind_address)?;
                     let address: SocketAddr = api_server_object.bind_address.parse().unwrap();
-
-                    let (handle, future) = api_service(
-                        address,
-                        tracker.clone(),
-                        api_server_object.clone()
-                    ).await;
-
-                    if api_server_object.ssl {
-                        apis_futures.push((handle, future));
-                    } else {
-                        api_futures.push((handle, future));
-                    }
+                    let (handle, future) = api_service(address, tracker.clone(), api_server_object.clone()).await;
+                    server_handles.push(handle);
+                    server_futures.push(future.boxed());
                 }
             }
-
-            if !api_futures.is_empty() {
-                let (handles, futures): (Vec<_>, Vec<_>) = api_futures.into_iter().unzip();
-                tokio_core.spawn(async move {
-                    let _ = try_join_all(futures).await;
-                    drop(handles);
-                });
-            }
-            if !apis_futures.is_empty() {
-                let (handles, futures): (Vec<_>, Vec<_>) = apis_futures.into_iter().unzip();
-                tokio_core.spawn(async move {
-                    let _ = try_join_all(futures).await;
-                    drop(handles);
-                });
-            }
-
-            let mut http_futures = Vec::new();
-            let mut https_futures = Vec::new();
 
             for http_server_object in &config.http_server {
                 if http_server_object.enabled {
                     http_check_host_and_port_used(&http_server_object.bind_address)?;
                     let address: SocketAddr = http_server_object.bind_address.parse().unwrap();
-
-                    let (handle, future) = http_service(
-                        address,
-                        tracker.clone(),
-                        http_server_object.clone()
-                    ).await;
-
-                    if http_server_object.ssl {
-                        https_futures.push((handle, future));
-                    } else {
-                        http_futures.push((handle, future));
-                    }
+                    let (handle, future) = http_service(address, tracker.clone(), http_server_object.clone()).await;
+                    server_handles.push(handle);
+                    server_futures.push(future.boxed());
                 }
-            }
-
-            if !http_futures.is_empty() {
-                let (handles, futures): (Vec<_>, Vec<_>) = http_futures.into_iter().unzip();
-                tokio_core.spawn(async move {
-                    let _ = try_join_all(futures).await;
-                    drop(handles);
-                });
-            }
-            if !https_futures.is_empty() {
-                let (handles, futures): (Vec<_>, Vec<_>) = https_futures.into_iter().unzip();
-                tokio_core.spawn(async move {
-                    let _ = try_join_all(futures).await;
-                    drop(handles);
-                });
             }
 
             let (udp_tx, udp_rx) = tokio::sync::watch::channel(false);
@@ -239,65 +199,42 @@ fn main() -> std::io::Result<()>
                 }
             }
 
-            let cluster_mode = tracker_config.cluster.clone();
-            let mut ws_futures = Vec::new();
-
-            match cluster_mode {
+            // validate_cluster has already rejected an empty cluster_bind_address (master) or
+            // cluster_master_address (slave).
+            match tracker_config.cluster {
                 ClusterMode::master => {
-
                     let bind_address = &tracker_config.cluster_bind_address;
-                    if !bind_address.is_empty() {
-                        http_check_host_and_port_used(bind_address)?;
-                        let address: SocketAddr = bind_address.parse().expect("Invalid cluster_bind_address");
-
-                        info!("[CLUSTER] Starting WebSocket master server on {}", address);
-
-                        let (handle, future) = websocket_master_service(
-                            address,
-                            tracker.clone(),
-                        ).await;
-
-                        ws_futures.push((handle, future));
-                    } else {
-                        warn!("[CLUSTER] Master mode enabled but cluster_bind_address is empty");
-                    }
+                    http_check_host_and_port_used(bind_address)?;
+                    let address: SocketAddr = bind_address.parse().expect("Invalid cluster_bind_address");
+                    info!("[CLUSTER] Starting WebSocket master server on {}", address);
+                    let (handle, future) = websocket_master_service(address, tracker.clone()).await;
+                    server_handles.push(handle);
+                    server_futures.push(future.boxed());
                 }
                 ClusterMode::slave => {
-
-                    let master_address = &tracker_config.cluster_master_address;
-                    if !master_address.is_empty() {
-                        info!("[CLUSTER] Starting WebSocket slave client connecting to {master_address}");
-
-
-                        let tracker_slave = tracker.clone();
-                        let shutdown_handler = tokio_shutdown.clone();
-                        tokio_core.spawn(async move {
-                            tokio::select! {
-                                () = start_slave_client(tracker_slave) => {
-                                    info!("[CLUSTER] Slave client stopped");
-                                }
-                                () = shutdown_handler.handle() => {
-                                    info!("[CLUSTER] Shutting down slave client...");
-                                }
+                    info!("[CLUSTER] Starting WebSocket slave client connecting to {}", tracker_config.cluster_master_address);
+                    let tracker_slave = tracker.clone();
+                    let shutdown_handler = tokio_shutdown.clone();
+                    tokio_core.spawn(async move {
+                        tokio::select! {
+                            () = start_slave_client(tracker_slave) => {
+                                info!("[CLUSTER] Slave client stopped");
                             }
-                        });
-                    } else {
-                        error!("[CLUSTER] Slave mode enabled but cluster_master_address is empty");
-                        exit(1);
-                    }
+                            () = shutdown_handler.handle() => {
+                                info!("[CLUSTER] Shutting down slave client...");
+                            }
+                        }
+                    });
                 }
                 ClusterMode::standalone => {
-
                     info!("[CLUSTER] Running in standalone mode");
                 }
             }
 
-
-            if !ws_futures.is_empty() {
-                let (handles, futures): (Vec<_>, Vec<_>) = ws_futures.into_iter().unzip();
+            if !server_futures.is_empty() {
                 tokio_core.spawn(async move {
-                    let _ = try_join_all(futures).await;
-                    drop(handles);
+                    join_all(server_futures).await;
+                    drop(server_handles);
                 });
             }
 
@@ -451,37 +388,34 @@ fn main() -> std::io::Result<()>
                 });
             }
 
-            tokio::select! {
-                // Ctrl-C or SIGTERM: the handle is the one every background task already stops on,
-                // registered at startup, so a `docker stop` / `systemctl stop` also gets the final save.
-                () = tokio_shutdown.handle() => {
-                    info!("Shutdown request received, shutting down...");
+            // Ctrl-C or SIGTERM: the handle is the one every background task already stops on,
+            // registered at startup, so a `docker stop` / `systemctl stop` also gets the final save.
+            tokio_shutdown.handle().await;
+            info!("Shutdown request received, shutting down...");
 
-                    let _ = udp_tx.send(true);
+            let _ = udp_tx.send(true);
 
-                    match try_join_all(udp_futures).await {
-                        Ok(_) => {}
-                        Err(error) => {
-                            sentry::capture_error(&error);
-                            error!("Errors happened on shutting down UDP sockets: {error}");
-                        }
-                    }
-
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-
-                    if any_persistent {
-                        info!("Saving final data to database...");
-
-                        TorrentTracker::save_all_updates(&tracker).await;
-                    }
-
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    info!("Server shutting down completed");
-
-                    mem::forget(tokio_core);
-                    mem::forget(udp_tokio_threads);
-                    Ok(())
+            match try_join_all(udp_futures).await {
+                Ok(_) => {}
+                Err(error) => {
+                    sentry::capture_error(&error);
+                    error!("Errors happened on shutting down UDP sockets: {error}");
                 }
             }
+
+            tokio::time::sleep(Duration::from_secs(1)).await;
+
+            if any_persistent {
+                info!("Saving final data to database...");
+
+                TorrentTracker::save_all_updates(&tracker).await;
+            }
+
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            info!("Server shutting down completed");
+
+            mem::forget(tokio_core);
+            mem::forget(udp_tokio_threads);
+            Ok(())
         })
 }

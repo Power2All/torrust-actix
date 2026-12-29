@@ -230,4 +230,27 @@ mod udp_tests {
             assert_eq!(spp.proxy_port, 65535);
         }
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_sockaddr_to_socketaddr() {
+        use crate::udp::impls::batch_recv::sockaddr_to_socketaddr;
+        use std::net::{
+            SocketAddr,
+            SocketAddrV6
+        };
+        let storage_of = |addr: SocketAddr| {
+            let sock_addr = socket2::SockAddr::from(addr);
+            let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            unsafe { std::ptr::copy_nonoverlapping(sock_addr.as_ptr().cast::<u8>(), (&raw mut storage).cast::<u8>(), sock_addr.len() as usize) };
+            storage
+        };
+        let v4: SocketAddr = "192.0.2.10:6881".parse().unwrap();
+        assert_eq!(sockaddr_to_socketaddr(&storage_of(v4)), Some(v4));
+        // Flow info and scope id are not carried over.
+        let v6 = SocketAddr::V6(SocketAddrV6::new("2001:db8::1".parse().unwrap(), 51413, 7, 3));
+        assert_eq!(sockaddr_to_socketaddr(&storage_of(v6)), Some("[2001:db8::1]:51413".parse().unwrap()));
+        let unknown: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        assert_eq!(sockaddr_to_socketaddr(&unknown), None);
+    }
 }

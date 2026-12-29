@@ -2,7 +2,6 @@ use crate::common::structs::custom_error::CustomError;
 use crate::security::security::validate_file_path;
 use crate::ssl::enums::server_identifier::ServerIdentifier;
 use crate::ssl::structs::certificate_bundle::CertificateBundle;
-use crate::ssl::structs::certificate_paths::CertificatePaths;
 use crate::ssl::structs::certificate_store::CertificateStore;
 use rustls::pki_types::pem::{
     Error as PemError,
@@ -44,13 +43,6 @@ impl CertificateStore {
         key_path: &str,
     ) -> Result<(), crate::ssl::enums::certificate_error::CertificateError> {
         let bundle = Self::load_bundle_from_files(cert_path, key_path)?;
-        self.paths.write().insert(
-            server_id.clone(),
-            CertificatePaths {
-                cert_path: cert_path.to_string(),
-                key_path: key_path.to_string(),
-            },
-        );
         self.bundles.write().insert(server_id, std::sync::Arc::new(bundle));
         Ok(())
     }
@@ -63,7 +55,7 @@ impl CertificateStore {
         self.bundles.read().get(server_id).cloned()
     }
 
-    /// Re-reads a server's certificate from its registered file paths (hot reload).
+    /// Re-reads a server's certificate from the file paths its current bundle was loaded from (hot reload).
     ///
     /// # Errors
     ///
@@ -72,13 +64,10 @@ impl CertificateStore {
         &self,
         server_id: &ServerIdentifier,
     ) -> Result<(), crate::ssl::enums::certificate_error::CertificateError> {
-        let paths = self
-            .paths
-            .read()
-            .get(server_id)
-            .cloned()
+        let current = self
+            .get_certificate(server_id)
             .ok_or_else(|| crate::ssl::enums::certificate_error::CertificateError::ServerNotFound(server_id.to_string()))?;
-        let bundle = Self::load_bundle_from_files(&paths.cert_path, &paths.key_path)?;
+        let bundle = Self::load_bundle_from_files(&current.cert_path, &current.key_path)?;
         self.bundles
             .write()
             .insert(server_id.clone(), std::sync::Arc::new(bundle));
@@ -123,10 +112,8 @@ impl CertificateStore {
         })?;
         let signing_key = rustls::crypto::ring::sign::any_supported_type(&tls_key)
             .map_err(|e| crate::ssl::enums::certificate_error::CertificateError::CertifiedKeyError(format!("{e}")))?;
-        let certified_key = std::sync::Arc::new(rustls::sign::CertifiedKey::new(tls_certs.clone(), signing_key));
+        let certified_key = std::sync::Arc::new(rustls::sign::CertifiedKey::new(tls_certs, signing_key));
         Ok(CertificateBundle {
-            certs: tls_certs,
-            key: tls_key,
             certified_key,
             loaded_at: chrono::Utc::now(),
             cert_path: cert_path.to_string(),

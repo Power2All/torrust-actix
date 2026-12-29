@@ -1,12 +1,3 @@
-use crate::api::api_blacklists::{
-    api_service_blacklist_clear,
-    api_service_blacklist_delete,
-    api_service_blacklist_get,
-    api_service_blacklist_post,
-    api_service_blacklists_delete,
-    api_service_blacklists_get,
-    api_service_blacklists_post
-};
 use crate::api::api_certificate::{
     api_service_certificate_reload,
     api_service_certificate_status
@@ -41,25 +32,27 @@ use crate::api::api_users::{
     api_service_users_get,
     api_service_users_post
 };
-use crate::api::api_whitelists::{
-    api_service_whitelist_clear,
-    api_service_whitelist_delete,
-    api_service_whitelist_get,
-    api_service_whitelist_post,
-    api_service_whitelists_delete,
-    api_service_whitelists_get,
-    api_service_whitelists_post
+use crate::api::api_lists::{
+    api_service_list_clear,
+    api_service_list_delete,
+    api_service_list_get,
+    api_service_list_post,
+    api_service_lists_delete,
+    api_service_lists_get,
+    api_service_lists_post
 };
 use crate::api::structs::api_service_data::ApiServiceData;
 use crate::api::structs::query_token::QueryToken;
-use crate::common::common::HexParseError;
+use crate::common::common::{
+    load_tls,
+    HexParseError
+};
 use serde::de::DeserializeOwned;
 use std::str::FromStr;
 use crate::config::structs::api_trackers_config::ApiTrackersConfig;
 use crate::config::structs::configuration::Configuration;
 use crate::security::security::constant_time_eq;
 use crate::ssl::enums::server_identifier::ServerIdentifier;
-use crate::ssl::structs::dynamic_certificate_resolver::DynamicCertificateResolver;
 use crate::stats::enums::stats_event::StatsEvent;
 use crate::tracker::structs::torrent_tracker::TorrentTracker;
 use actix_cors::Cors;
@@ -131,30 +124,30 @@ pub fn api_service_routes(data: Arc<ApiServiceData>) -> Box<dyn Fn(&mut ServiceC
             .route(web::delete().to(api_service_torrents_delete))
         );
         cfg.service(web::resource("api/whitelist/clear")
-            .route(web::delete().to(api_service_whitelist_clear))
+            .route(web::delete().to(api_service_list_clear::<true>))
         );
         cfg.service(web::resource("api/whitelist/{info_hash}")
-            .route(web::get().to(api_service_whitelist_get))
-            .route(web::post().to(api_service_whitelist_post))
-            .route(web::delete().to(api_service_whitelist_delete))
+            .route(web::get().to(api_service_list_get::<true>))
+            .route(web::post().to(api_service_list_post::<true>))
+            .route(web::delete().to(api_service_list_delete::<true>))
         );
         cfg.service(web::resource("api/whitelists")
-            .route(web::get().to(api_service_whitelists_get))
-            .route(web::post().to(api_service_whitelists_post))
-            .route(web::delete().to(api_service_whitelists_delete))
+            .route(web::get().to(api_service_lists_get::<true>))
+            .route(web::post().to(api_service_lists_post::<true>))
+            .route(web::delete().to(api_service_lists_delete::<true>))
         );
         cfg.service(web::resource("api/blacklist/clear")
-            .route(web::delete().to(api_service_blacklist_clear))
+            .route(web::delete().to(api_service_list_clear::<false>))
         );
         cfg.service(web::resource("api/blacklist/{info_hash}")
-            .route(web::get().to(api_service_blacklist_get))
-            .route(web::post().to(api_service_blacklist_post))
-            .route(web::delete().to(api_service_blacklist_delete))
+            .route(web::get().to(api_service_list_get::<false>))
+            .route(web::post().to(api_service_list_post::<false>))
+            .route(web::delete().to(api_service_list_delete::<false>))
         );
         cfg.service(web::resource("api/blacklists")
-            .route(web::get().to(api_service_blacklists_get))
-            .route(web::post().to(api_service_blacklists_post))
-            .route(web::delete().to(api_service_blacklists_delete))
+            .route(web::get().to(api_service_lists_get::<false>))
+            .route(web::post().to(api_service_lists_post::<false>))
+            .route(web::delete().to(api_service_lists_delete::<false>))
         );
         cfg.service(web::resource("api/key/{key_hash}")
             .route(web::get().to(api_service_key_get))
@@ -215,16 +208,14 @@ pub async fn api_service(
     api_server_object: ApiTrackersConfig
 ) -> (ServerHandle, impl Future<Output=Result<(), std::io::Error>>)
 {
-    let tls_config = api_server_object.ssl.then(|| {
-        info!("[APIS] Starting server listener with SSL on {addr}");
-        if api_server_object.ssl_key.is_empty() || api_server_object.ssl_cert.is_empty() {
-            error!("[APIS] No SSL key or SSL certificate given, exiting...");
-            exit(1);
-        }
-        let server_id = ServerIdentifier::ApiServer(addr.to_string());
-        DynamicCertificateResolver::server_config(&data.certificate_store, server_id, &api_server_object.ssl_cert, &api_server_object.ssl_key)
-            .unwrap_or_else(|e| panic!("[APIS] Failed to load SSL certificate: {e}"))
-    });
+    let tls_config = api_server_object.ssl.then(|| load_tls(
+        "APIS",
+        &format!("Starting server listener with SSL on {addr}"),
+        &data.certificate_store,
+        ServerIdentifier::ApiServer(addr.to_string()),
+        &api_server_object.ssl_cert,
+        &api_server_object.ssl_key
+    ));
     let tag = if tls_config.is_some() { "APIS" } else { "API" };
     if tls_config.is_none() {
         info!("[API] Starting server listener on {addr}");
@@ -352,6 +343,18 @@ pub async fn api_service_openapi_json(request: HttpRequest, data: Data<Arc<ApiSe
     HttpResponse::Ok().content_type(ContentType::json()).body(openapi_file)
 }
 
+/// The `DELETE …/clear` endpoints: empties `table` when it is persistent (`500 database error` when
+/// that fails), then runs `clear` on the in-memory state and answers `200 ok`.
+pub async fn api_clear_table(request: &HttpRequest, data: &Data<Arc<ApiServiceData>>, persistent: Option<bool>, table: &str, clear: impl FnOnce()) -> HttpResponse
+{
+    if let Some(response) = api_guard(request, data).await { return response; }
+    if persistent.unwrap_or(data.torrent_tracker.config.database.persistent) && data.torrent_tracker.sqlx.clear_table(table).await.is_err() {
+        return HttpResponse::InternalServerError().content_type(ContentType::json()).json(json!({"status": "database error"}));
+    }
+    clear();
+    HttpResponse::Ok().content_type(ContentType::json()).json(json!({"status": "ok"}))
+}
+
 /// Reads a request body into memory, capped at 1 MiB, and parses it as JSON. Runs inside the
 /// handler, after [`api_guard`], so an unauthenticated request is refused before its body is read.
 ///
@@ -372,7 +375,7 @@ pub async fn api_json_body<T: DeserializeOwned>(mut payload: web::Payload) -> Re
     serde_json::from_slice(&body).map_err(|_| bad("bad json body"))
 }
 
-/// Parses a 40-character hex id ([`InfoHash`] or [`UserId`](crate::tracker::structs::user_id::UserId))
+/// Parses a 40-character hex id ([`InfoHash`](crate::tracker::structs::info_hash::InfoHash) or [`UserId`](crate::tracker::structs::user_id::UserId))
 /// from a path or body value.
 ///
 /// # Errors

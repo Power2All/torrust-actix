@@ -1,4 +1,5 @@
 use crate::api::api::{
+    api_clear_table,
     api_guard,
     api_json_body,
     parse_hex_id
@@ -178,14 +179,9 @@ pub async fn api_service_keys_delete(request: HttpRequest, payload: web::Payload
 /// `DELETE /api/keys/clear` — empties the key table.
 pub async fn api_service_keys_clear(request: HttpRequest, data: Data<Arc<ApiServiceData>>) -> HttpResponse
 {
-    if let Some(response) = api_guard(&request, &data).await { return response; }
-    if data.torrent_tracker.config.database_structure.keys.persistent.unwrap_or(data.torrent_tracker.config.database.persistent) {
-        let table = data.torrent_tracker.config.database_structure.keys.table_name.clone();
-        if data.torrent_tracker.sqlx.clear_table(&table).await.is_err() {
-            return HttpResponse::InternalServerError().content_type(ContentType::json()).json(json!({"status": "database error"}));
-        }
-    }
-    data.torrent_tracker.clear_keys();
-    data.torrent_tracker.clear_key_updates();
-    HttpResponse::Ok().content_type(ContentType::json()).json(json!({"status": "ok"}))
+    let structure = &data.torrent_tracker.config.database_structure.keys;
+    api_clear_table(&request, &data, structure.persistent, &structure.table_name, || {
+        data.torrent_tracker.clear_keys();
+        data.torrent_tracker.clear_key_updates();
+    }).await
 }

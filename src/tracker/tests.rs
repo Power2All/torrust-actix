@@ -68,7 +68,6 @@ mod tracker_tests {
             numwant: 72,
             rtctorrent: None,
             rtcoffer: None,
-            rtcrequest: None,
             rtcanswer: None,
             rtcanswerfor: None,
         }
@@ -76,13 +75,11 @@ mod tracker_tests {
 
     fn peer(left: u64) -> TorrentPeer {
         TorrentPeer {
-            peer_id: PeerId([1u8; 20]),
             peer_addr: SocketAddr::from_str("10.0.0.1:6881").unwrap(),
-            updated: std::time::Instant::now(),
+            updated: crate::tracker::structs::peer_timestamp::PeerTimestamp::now(),
             uploaded: NumberOfBytes(0),
             downloaded: NumberOfBytes(0),
             left: NumberOfBytes(left as i64),
-            event: AnnounceEvent::Started,
             key: None,
             rtc_data: None,
         }
@@ -310,8 +307,8 @@ mod tracker_tests {
         // A keyless peer that missed two announce intervals may be replaced from a new address.
         tracker.handle_announce(&from("10.0.0.1", None, AnnounceEvent::Started), None).await.unwrap();
         let interval = tracker.config.tracker_config.request_interval;
-        tracker.torrents_sharding.shard_for(info_hash).write().get_mut(&info_hash).unwrap()
-            .peers.get_mut(&peer_id).unwrap().updated = std::time::Instant::now() - std::time::Duration::from_secs(2 * interval + 1);
+        tracker.torrents_sharding.shard_for(info_hash).write().get_mut(&info_hash).unwrap().get_mut()
+            .peers.get_mut(&peer_id).unwrap().updated = (std::time::Instant::now() - std::time::Duration::from_secs(2 * interval + 1)).into();
         tracker.handle_announce(&from("10.0.0.4", None, AnnounceEvent::Started), None).await.unwrap();
         assert_eq!(stored_ip(&tracker).as_deref(), Some("10.0.0.4"), "a stale keyless peer can move");
     }
@@ -321,18 +318,37 @@ mod tracker_tests {
         use crate::stats::enums::stats_event::StatsEvent;
         use crate::tracker::enums::updates_action::UpdatesAction;
         let tracker = tracker(0).await;
-        assert!(tracker.add_whitelist_update(hash(1), UpdatesAction::Add));
-        assert!(!tracker.add_whitelist_update(hash(1), UpdatesAction::Remove));
-        assert!(tracker.add_whitelist_update(hash(2), UpdatesAction::Add));
+        assert!(tracker.whitelist.add_update(hash(1), UpdatesAction::Add));
+        assert!(!tracker.whitelist.add_update(hash(1), UpdatesAction::Remove));
+        assert!(tracker.whitelist.add_update(hash(2), UpdatesAction::Add));
         assert_eq!(tracker.get_stats().whitelist_updates, 2);
-        let flushed = tracker.torrents_whitelist_updates.read().clone();
+        let flushed = tracker.whitelist.updates.read().clone();
         assert_eq!(flushed[&hash(1)].1, UpdatesAction::Remove);
         // hash(2) is replaced while the snapshot is being saved, so it must survive the retire.
-        tracker.add_whitelist_update(hash(2), UpdatesAction::Remove);
-        tracker.retire_flushed(&tracker.torrents_whitelist_updates, &flushed, |(seq, _)| *seq, StatsEvent::WhitelistUpdates);
-        let left = tracker.torrents_whitelist_updates.read().clone();
+        tracker.whitelist.add_update(hash(2), UpdatesAction::Remove);
+        tracker.retire_flushed(&tracker.whitelist.updates, &flushed, |(seq, _)| *seq, StatsEvent::WhitelistUpdates);
+        let left = tracker.whitelist.updates.read().clone();
         assert_eq!(left.len(), 1);
         assert_eq!(left[&hash(2)].1, UpdatesAction::Remove);
         assert_eq!(tracker.get_stats().whitelist_updates, 1);
+    }
+
+    #[tokio::test]
+    async fn import_types_read_what_export_writes() {
+        let tracker = tracker(0).await;
+        tracker.set_torrent_completed(hash(1), 3);
+        let torrents = serde_json::to_vec(&tracker.torrents_sharding.get_all_content()).unwrap();
+        let torrents: BTreeMap<InfoHash, serde_json::Value> = serde_json::from_slice(&torrents).unwrap();
+        assert_eq!(torrents[&hash(1)]["completed"].as_u64(), Some(3));
+        let list: Vec<InfoHash> = serde_json::from_slice(&serde_json::to_vec(&vec![hash(2)]).unwrap()).unwrap();
+        assert_eq!(list, vec![hash(2)]);
+        let keys: BTreeMap<InfoHash, i64> = serde_json::from_slice(&serde_json::to_vec(&BTreeMap::from([(hash(3), 9i64)])).unwrap()).unwrap();
+        assert_eq!(keys[&hash(3)], 9);
+        let user_id = add_test_user(&tracker);
+        tracker.update_user_on_announce(user_id, false, |user| { user.torrents_active.insert(hash(1), 5); });
+        let users = serde_json::to_vec(&tracker.get_users()).unwrap();
+        let users: BTreeMap<UserId, UserEntryItem> = serde_json::from_slice(&users).unwrap();
+        assert_eq!(users[&user_id].user_id, Some(1));
+        assert!(users[&user_id].torrents_active.is_empty(), "import starts users with no active torrents");
     }
 }

@@ -12,26 +12,30 @@ use fern::colors::{
     Color,
     ColoredLevelConfig
 };
-use log::info;
-use std::fmt;
-use std::fmt::Formatter;
-use std::time::{
-    Duration,
-    SystemTime
+use crate::ssl::enums::server_identifier::ServerIdentifier;
+use crate::ssl::structs::certificate_store::CertificateStore;
+use crate::ssl::structs::dynamic_certificate_resolver::DynamicCertificateResolver;
+use log::{
+    error,
+    info
 };
-use crate::common::structs::shutdown::Shutdown;
+use std::borrow::Cow;
+use std::sync::Arc;
+use std::time::SystemTime;
 
 /// Parses a URL query string into a map of lower-cased keys to raw (percent-decoded) values.
 ///
 /// Values are kept as bytes because BitTorrent info-hashes and peer ids are binary.
-/// Repeated keys accumulate multiple values.
+/// Repeated keys accumulate multiple values. Keys and values borrow from `query` and are copied
+/// only when decoding changes them (a `%` escape, an upper-case key), which leaves an announce
+/// with its percent-encoded `info_hash` and `peer_id` as the only copies.
 ///
 /// # Errors
 ///
 /// Returns a [`CustomError`] when the query string exceeds `MAX_QUERY_STRING_LENGTH` or a
 /// decoded value exceeds `MAX_PERCENT_DECODED_SIZE`.
 #[inline]
-pub fn parse_query(query: Option<&str>) -> Result<QueryMap, CustomError> {
+pub fn parse_query(query: Option<&str>) -> Result<QueryMap<'_>, CustomError> {
     let mut queries: QueryMap = QueryMap::with_capacity_and_hasher(12, Default::default());
     if let Some(result) = query {
         validate_query_string_length(result)?;
@@ -39,52 +43,35 @@ pub fn parse_query(query: Option<&str>) -> Result<QueryMap, CustomError> {
             if query_item.is_empty() {
                 continue;
             }
-            if let Some(equal_pos) = query_item.find('=') {
-                let (key_part, value_part) = query_item.split_at(equal_pos);
-                let key_name_raw = key_part;
-                let value_data_raw = &value_part[1..];
-                let key_name = if key_name_raw.contains('%') || key_name_raw.contains('+') {
-                    percent_encoding::percent_decode_str(key_name_raw)
-                        .decode_utf8_lossy()
-                        .to_lowercase()
-                } else {
-                    key_name_raw.to_ascii_lowercase()
-                };
-                if key_name.is_empty() {
-                    continue;
-                }
-                // `percent_decode_str` only rewrites `%XX`; without one it is a byte-by-byte
-                // iterator doing the work of a memcpy. Most announce values have no escape.
-                let value_data = if value_data_raw.contains('%') {
-                    percent_encoding::percent_decode_str(value_data_raw).collect::<Vec<u8>>()
-                } else {
-                    value_data_raw.as_bytes().to_vec()
-                };
-                if value_data.len() > MAX_PERCENT_DECODED_SIZE {
-                    return Err(CustomError::new(&format!(
-                        "Percent-decoded value exceeds maximum size of {MAX_PERCENT_DECODED_SIZE} bytes"
-                    )));
-                }
-                queries
-                    .entry(key_name)
-                    .or_default()
-                    .push(value_data);
+            let (key_name_raw, value_data_raw) = query_item.split_once('=').unwrap_or((query_item, ""));
+            let key_name: Cow<str> = if key_name_raw.contains('%') {
+                Cow::Owned(percent_encoding::percent_decode_str(key_name_raw)
+                    .decode_utf8_lossy()
+                    .to_lowercase())
+            } else if key_name_raw.bytes().any(|b| b.is_ascii_uppercase()) {
+                Cow::Owned(key_name_raw.to_ascii_lowercase())
             } else {
-                let key_name = if query_item.contains('%') || query_item.contains('+') {
-                    percent_encoding::percent_decode_str(query_item)
-                        .decode_utf8_lossy()
-                        .to_lowercase()
-                } else {
-                    query_item.to_ascii_lowercase()
-                };
-                if key_name.is_empty() {
-                    continue;
-                }
-                queries
-                    .entry(key_name)
-                    .or_default()
-                    .push(Vec::new());
+                Cow::Borrowed(key_name_raw)
+            };
+            if key_name.is_empty() {
+                continue;
             }
+            // `percent_decode_str` only rewrites `%XX`; without one it is a byte-by-byte
+            // iterator doing the work of a memcpy. Most announce values have no escape.
+            let value_data: Cow<[u8]> = if value_data_raw.contains('%') {
+                Cow::Owned(percent_encoding::percent_decode_str(value_data_raw).collect::<Vec<u8>>())
+            } else {
+                Cow::Borrowed(value_data_raw.as_bytes())
+            };
+            if value_data.len() > MAX_PERCENT_DECODED_SIZE {
+                return Err(CustomError::new(&format!(
+                    "Percent-decoded value exceeds maximum size of {MAX_PERCENT_DECODED_SIZE} bytes"
+                )));
+            }
+            queries
+                .entry(key_name)
+                .or_default()
+                .push(value_data);
         }
     }
     Ok(queries)
@@ -131,13 +118,6 @@ pub fn hex_to_id(s: &str) -> Result<[u8; 20], HexParseError> {
     Ok(out)
 }
 
-/// Formats a 20-byte binary hash as 40 lowercase hex characters into `f`.
-pub(crate) fn bin2hex(data: &[u8; 20], f: &mut Formatter) -> fmt::Result {
-    let mut chars = [0u8; 40];
-    hex::encode_to_slice(data, &mut chars).expect("failed to hexlify");
-    write!(f, "{}", std::str::from_utf8(&chars).unwrap())
-}
-
 /// A 20-byte hash rendered as 40 lowercase hex characters in a stack buffer.
 ///
 /// The field is private: [`bin20_to_hex`] must remain the only constructor for
@@ -157,8 +137,7 @@ impl Hex20 {
 #[inline]
 pub fn bin20_to_hex(data: &[u8; 20]) -> Hex20 {
     let mut buffer = [0u8; 40];
-    // Same `hex` crate `bin2hex` above already uses; it writes lowercase ASCII only, which is
-    // what `Hex20::as_str`'s `from_utf8_unchecked` relies on.
+    // The `hex` crate writes lowercase ASCII only, which is what `Hex20::as_str`'s `from_utf8_unchecked` relies on.
     hex::encode_to_slice(data, &mut buffer).expect("40 == 2 * 20");
     Hex20(buffer)
 }
@@ -215,15 +194,6 @@ pub fn current_time() -> u64 {
         .as_secs()
 }
 
-/// Waits up to `timeout` for the shutdown signal.
-///
-/// Returns `true` when shutdown was signalled, `false` when the timeout elapsed.
-pub async fn shutdown_waiting(timeout: Duration, shutdown_handler: Shutdown) -> bool {
-    tokio::time::timeout(timeout, shutdown_handler.handle())
-        .await
-        .is_ok()
-}
-
 /// Returns the SHA-1 digest of the given string, used to derive stable 20-byte identifiers.
 ///
 /// ASCII case is folded first: a UUID is the same user however it is cased, and the API stores it
@@ -240,6 +210,21 @@ pub fn hash_id(id: &str) -> [u8; 20] {
 pub fn init_compression(enabled: bool, algorithm: CompressionAlgorithm, level: u32) {
     let _ = COMPRESSION.set(CompressionState { enabled, algorithm, level });
 }
+/// The TLS config of a listener started with SSL: logs `[{tag}] {start}`, exits when the key or
+/// certificate path is empty, and panics when the certificate cannot be loaded.
+///
+/// The certificate is served through `store`, so `POST /api/certificate/reload` renews it
+/// without a restart.
+pub fn load_tls(tag: &str, start: &str, store: &Arc<CertificateStore>, server_id: ServerIdentifier, cert: &str, key: &str) -> rustls::ServerConfig {
+    info!("[{tag}] {start}");
+    if key.is_empty() || cert.is_empty() {
+        error!("[{tag}] No SSL key or SSL certificate given, exiting...");
+        std::process::exit(1);
+    }
+    DynamicCertificateResolver::server_config(store, server_id, cert, key)
+        .unwrap_or_else(|e| panic!("[{tag}] Failed to load SSL certificate: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{hex_to_id, HexParseError};

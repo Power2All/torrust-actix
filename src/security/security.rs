@@ -9,12 +9,11 @@ pub const MAX_OFFER_ID_LENGTH: usize = 128;
 pub const MAX_QUERY_STRING_LENGTH: usize = 8192;
 
 /// Generates an API key from 32 cryptographically secure random bytes, encoded as a
-/// 43-character URL-safe Base64 string (no padding).
+/// 64-character lowercase hex string.
 pub fn generate_secure_api_key() -> String {
     let mut rng = rand::rng();
-    let bytes: Vec<u8> = (0..32).map(|_| rng.random()).collect();
-    use base64::prelude::*;
-    BASE64_URL_SAFE_NO_PAD.encode(&bytes)
+    let bytes: [u8; 32] = rng.random();
+    hex::encode(bytes)
 }
 
 /// Checks that an API key is at least 32 characters and contains at least two character

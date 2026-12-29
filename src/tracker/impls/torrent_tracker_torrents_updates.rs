@@ -1,8 +1,7 @@
-use crate::cache::structs::torrent_peer_counts::TorrentPeerCounts;
 use crate::stats::enums::stats_event::StatsEvent;
 use crate::tracker::enums::updates_action::UpdatesAction;
 use crate::tracker::structs::info_hash::InfoHash;
-use crate::tracker::structs::torrent_update_data::TorrentUpdateData;
+use crate::tracker::structs::torrent_counts::TorrentCounts;
 use crate::tracker::structs::torrent_tracker::TorrentTracker;
 use log::{
     debug,
@@ -19,8 +18,8 @@ use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Monotonic, process-local sequence number used as the dedupe ordering
-/// key for every queued update (torrents, keys, users, whitelist, blacklist).
+/// Monotonic, process-local sequence number used as the dedupe ordering key for the key,
+/// whitelist and blacklist update queues (the torrent and user queues count per shard).
 /// Replaces wall-clock nanoseconds (`SystemTime::now()`), which can jump
 /// backwards on NTP corrections / leap seconds and would let an older update
 /// win the dedupe, and which two updates in one clock tick (100 ns on Windows)
@@ -45,10 +44,10 @@ impl TorrentTracker {
         let persistent = tracker.config.database.persistent;
         let wanted = |enabled: bool, table: Option<bool>| (persistent && enabled) || table.unwrap_or(persistent);
         if wanted(modes.whitelist_enabled, structure.whitelist.persistent) {
-            tracker.load_whitelist(Arc::clone(tracker)).await;
+            tracker.whitelist.load(tracker.sqlx.load_whitelist(Arc::clone(tracker)), modes.whitelist_enabled).await;
         }
         if wanted(modes.blacklist_enabled, structure.blacklist.persistent) {
-            tracker.load_blacklist(Arc::clone(tracker)).await;
+            tracker.blacklist.load(tracker.sqlx.load_blacklist(Arc::clone(tracker)), false).await;
         }
         if wanted(modes.keys_enabled, structure.keys.persistent) {
             tracker.load_keys(Arc::clone(tracker)).await;
@@ -72,15 +71,21 @@ impl TorrentTracker {
                     let _ = tracker.$save(Arc::clone(&tracker)).await;
                 })
             }};
+            ($list:ident, $save:ident) => {{
+                let tracker = Arc::clone(tracker);
+                tokio::spawn(async move {
+                    let _ = tracker.$list.save_updates(&tracker, async |updates| tracker.sqlx.$save(Arc::clone(&tracker), updates).await).await;
+                })
+            }};
         }
         let structure = &tracker.config.database_structure;
         let persistent = tracker.config.database.persistent;
         let mut tasks = vec![flush!(save_torrent_updates)];
         if structure.whitelist.persistent.unwrap_or(persistent) {
-            tasks.push(flush!(save_whitelist_updates));
+            tasks.push(flush!(whitelist, save_whitelist));
         }
         if structure.blacklist.persistent.unwrap_or(persistent) {
-            tasks.push(flush!(save_blacklist_updates));
+            tasks.push(flush!(blacklist, save_blacklist));
         }
         if structure.keys.persistent.unwrap_or(persistent) {
             tasks.push(flush!(save_key_updates));
@@ -118,9 +123,9 @@ impl TorrentTracker {
     ///
     /// Returns `true` when a new queue slot was created; a `false` means an update for the same
     /// info-hash was already pending and has been superseded.
-    pub fn add_torrent_update(&self, info_hash: InfoHash, torrent_update_data: TorrentUpdateData, updates_action: UpdatesAction) -> bool
+    pub fn add_torrent_update(&self, info_hash: InfoHash, torrent_update_data: TorrentCounts, updates_action: UpdatesAction) -> bool
     {
-        if self.torrents_updates.insert(next_seq(), info_hash, torrent_update_data, updates_action) {
+        if self.torrents_updates.insert(info_hash, torrent_update_data, updates_action) {
             self.update_stats(StatsEvent::TorrentsUpdates, 1);
             true
         } else {
@@ -129,7 +134,7 @@ impl TorrentTracker {
     }
 
     /// Returns a copy of the pending torrent-update queue, keyed by info-hash.
-    pub fn get_torrent_updates(&self) -> BTreeMap<InfoHash, (TorrentUpdateData, UpdatesAction)>
+    pub fn get_torrent_updates(&self) -> BTreeMap<InfoHash, (TorrentCounts, UpdatesAction)>
     {
         self.torrents_updates.snapshot()
             .into_iter()
@@ -160,7 +165,7 @@ impl TorrentTracker {
         let mapping_len = drained_updates.len();
         self.update_stats(StatsEvent::TorrentsUpdates, -(mapping_len as i64));
         let is_persistent = torrent_tracker.config.database_structure.torrents.persistent.unwrap_or(torrent_tracker.config.database.persistent);
-        let torrents_to_save: BTreeMap<InfoHash, (TorrentUpdateData, UpdatesAction)> = drained_updates
+        let torrents_to_save: BTreeMap<InfoHash, (TorrentCounts, UpdatesAction)> = drained_updates
             .iter()
             .map(|(info_hash, (_, torrent_update_data, updates_action))| (*info_hash, (*torrent_update_data, *updates_action)))
             .collect();
@@ -179,21 +184,10 @@ impl TorrentTracker {
             let cache_ttl = self.config.cache.as_ref().and_then(|c| {
                 if c.ttl > 0 { Some(c.ttl) } else { None }
             });
-            let cache_data: Vec<(InfoHash, TorrentPeerCounts)> = torrents_to_save
+            let cache_data: Vec<(InfoHash, TorrentCounts)> = torrents_to_save
                 .iter()
                 .filter(|(_, (_, action))| *action != UpdatesAction::Remove)
-                .map(|(hash, (entry, _))| {
-                    let counts = TorrentPeerCounts {
-                        bt_seeds_ipv4: entry.seeds_ipv4,
-                        bt_seeds_ipv6: entry.seeds_ipv6,
-                        rtc_seeds:     entry.rtc_seeds,
-                        bt_peers_ipv4: entry.peers_ipv4,
-                        bt_peers_ipv6: entry.peers_ipv6,
-                        rtc_peers:     entry.rtc_peers,
-                        completed:     entry.completed,
-                    };
-                    (*hash, counts)
-                })
+                .map(|(hash, (counts, _))| (*hash, *counts))
                 .collect();
             if !cache_data.is_empty() {
                 match cache.set_torrent_peers_batch(&cache_data, cache_ttl).await {

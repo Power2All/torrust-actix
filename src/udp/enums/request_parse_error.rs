@@ -1,15 +1,12 @@
-use std::borrow::Cow;
-use crate::udp::structs::connection_id::ConnectionId;
 use crate::udp::structs::transaction_id::TransactionId;
 
+/// Why a datagram could not be parsed, reduced to what decides the answer.
 #[derive(Debug)]
 pub enum RequestParseError {
+    /// Answered with a `BadRequest` error packet: the transaction id is known.
     Sendable {
-        connection_id: ConnectionId,
         transaction_id: TransactionId,
-        err: Cow<'static, str>,
     },
-    Unsendable {
-        err: Cow<'static, str>,
-    },
+    /// Dropped without an answer.
+    Unsendable,
 }

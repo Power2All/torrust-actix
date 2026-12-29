@@ -3,6 +3,7 @@ use crate::tracker::enums::snapshot_maps::SnapshotMaps;
 use crate::tracker::structs::announce_entry::AnnounceEntry;
 use crate::tracker::structs::info_hash::InfoHash;
 use crate::tracker::structs::peer_id::PeerId;
+use crate::tracker::structs::rtc_data::RtcData;
 use crate::tracker::structs::torrent_tracker::TorrentTracker;
 
 impl TorrentTracker {
@@ -14,7 +15,7 @@ impl TorrentTracker {
         let snapshot = {
             let shard = self.torrents_sharding.shard_for(info_hash);
             let lock = shard.read();
-            lock.get(&info_hash).map(|entry| AnnounceEntry::from_entry(entry, SnapshotMaps::Rtc))
+            lock.get(&info_hash).map(|entry| AnnounceEntry::from_entry(&entry.read(), SnapshotMaps::Rtc))
         };
         if let Some(mut filtered_entry) = snapshot {
             if requester_is_seed {
@@ -30,6 +31,17 @@ impl TorrentTracker {
         }
     }
 
+    /// Runs `f` on the RTC state of `peer_id`, under the torrent's write lock. `None` when the
+    /// torrent or the peer is not present, or the peer has no RTC state.
+    fn with_rtc_mut<R>(&self, info_hash: InfoHash, peer_id: PeerId, f: impl FnOnce(&mut RtcData) -> R) -> Option<R> {
+        let shard = self.torrents_sharding.shard_for(info_hash).read();
+        let mut torrent_entry = shard.get(&info_hash)?.write();
+        let extra = torrent_entry.extra.as_deref_mut()?;
+        let peer = extra.rtc_seeds.get_mut(&peer_id)
+            .or_else(|| extra.rtc_peers.get_mut(&peer_id))?;
+        peer.rtc_data.as_deref_mut().map(f)
+    }
+
     /// Queues a leecher's SDP answer on the target seeder's pending-answers list.
     ///
     /// The answer is compressed in memory and delivered on the seeder's next announce poll.
@@ -40,62 +52,34 @@ impl TorrentTracker {
     /// entry to make room.
     pub fn store_rtc_answer(&self, info_hash: InfoHash, seeder_peer_id: PeerId, answerer_peer_id: PeerId, sdp_answer: &str) -> bool {
         let max_pending = self.config.tracker_config.max_rtc_pending_answers as usize;
-        let shard = self.torrents_sharding.shard_for(info_hash);
-        let mut lock = shard.write();
-        if let Some(torrent_entry) = lock.get_mut(&info_hash) {
-            let peer = torrent_entry.rtc_seeds.get_mut(&seeder_peer_id)
-                .or_else(|| torrent_entry.rtc_peers.get_mut(&seeder_peer_id));
-            if let Some(seeder) = peer
-                && let Some(ref mut rtc) = seeder.rtc_data {
-                if let Some(slot) = rtc.pending_answers.iter_mut().find(|(id, _)| *id == answerer_peer_id) {
-                    slot.1 = CompressedBytes::compress(sdp_answer);
-                    return true;
-                }
-                while rtc.pending_answers.len() >= max_pending {
-                    rtc.pending_answers.remove(0);
-                }
-                rtc.pending_answers.push((answerer_peer_id, CompressedBytes::compress(sdp_answer)));
-                return true;
+        self.with_rtc_mut(info_hash, seeder_peer_id, |rtc| {
+            if let Some(slot) = rtc.pending_answers.iter_mut().find(|(id, _)| *id == answerer_peer_id) {
+                slot.1 = CompressedBytes::compress(sdp_answer);
+                return;
             }
-        }
-        false
+            while rtc.pending_answers.len() >= max_pending {
+                rtc.pending_answers.remove(0);
+            }
+            rtc.pending_answers.push((answerer_peer_id, CompressedBytes::compress(sdp_answer)));
+        }).is_some()
     }
 
     /// Drains and returns all pending SDP answers queued for the given peer, decompressed.
     ///
     /// Subsequent calls return an empty vector until new answers arrive.
     pub fn take_rtc_pending_answers(&self, info_hash: InfoHash, peer_id: PeerId) -> Vec<(PeerId, String)> {
-        let shard = self.torrents_sharding.shard_for(info_hash);
-        let mut lock = shard.write();
-        if let Some(torrent_entry) = lock.get_mut(&info_hash) {
-            let peer = torrent_entry.rtc_seeds.get_mut(&peer_id)
-                .or_else(|| torrent_entry.rtc_peers.get_mut(&peer_id));
-            if let Some(p) = peer
-                && let Some(ref mut rtc) = p.rtc_data {
-                return std::mem::take(&mut rtc.pending_answers)
-                    .into_iter()
-                    .map(|(id, cb)| (id, cb.decompress()))
-                    .collect();
-            }
-        }
-        Vec::new()
+        self.with_rtc_mut(info_hash, peer_id, |rtc| {
+            std::mem::take(&mut rtc.pending_answers)
+                .into_iter()
+                .map(|(id, cb)| (id, cb.decompress()))
+                .collect()
+        }).unwrap_or_default()
     }
 
     /// Replaces the peer's SDP offer, compressed in memory.
     ///
     /// Returns `false` when the peer is not present or has no RTC state.
     pub fn update_rtc_sdp_offer(&self, info_hash: InfoHash, peer_id: PeerId, sdp_offer: &str) -> bool {
-        let shard = self.torrents_sharding.shard_for(info_hash);
-        let mut lock = shard.write();
-        if let Some(torrent_entry) = lock.get_mut(&info_hash) {
-            let peer = torrent_entry.rtc_seeds.get_mut(&peer_id)
-                .or_else(|| torrent_entry.rtc_peers.get_mut(&peer_id));
-            if let Some(torrent_peer) = peer
-                && let Some(ref mut rtc) = torrent_peer.rtc_data {
-                rtc.sdp_offer = Some(CompressedBytes::compress(sdp_offer));
-                return true;
-            }
-        }
-        false
+        self.with_rtc_mut(info_hash, peer_id, |rtc| rtc.sdp_offer = Some(CompressedBytes::compress(sdp_offer))).is_some()
     }
 }

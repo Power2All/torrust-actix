@@ -1,6 +1,6 @@
 use crate::cache::enums::cache_error::CacheError;
 use crate::cache::structs::cache_connector_redis::CacheConnectorRedis;
-use crate::cache::structs::torrent_peer_counts::TorrentPeerCounts;
+use crate::tracker::structs::torrent_counts::TorrentCounts;
 use crate::cache::structs::user_stat_counts::UserStatCounts;
 use crate::tracker::structs::info_hash::InfoHash;
 use log::debug;
@@ -29,7 +29,7 @@ impl CacheConnectorRedis {
 
     pub async fn set_torrent_peers_batch(
         &self,
-        data: &[(InfoHash, TorrentPeerCounts)],
+        data: &[(InfoHash, TorrentCounts)],
         ttl: Option<u64>,
     ) -> Result<(), CacheError> {
         if data.is_empty() {
@@ -41,18 +41,18 @@ impl CacheConnectorRedis {
             let key = self.torrent_key(info_hash);
             if self.split_peers {
                 pipe.hset_multiple(&key, &[
-                    ("bt_seeds_ipv4", counts.bt_seeds_ipv4),
-                    ("bt_seeds_ipv6", counts.bt_seeds_ipv6),
+                    ("bt_seeds_ipv4", counts.seeds_ipv4),
+                    ("bt_seeds_ipv6", counts.seeds_ipv6),
                     ("rtc_seeds",     counts.rtc_seeds),
-                    ("bt_peers_ipv4", counts.bt_peers_ipv4),
-                    ("bt_peers_ipv6", counts.bt_peers_ipv6),
+                    ("bt_peers_ipv4", counts.peers_ipv4),
+                    ("bt_peers_ipv6", counts.peers_ipv6),
                     ("rtc_peers",     counts.rtc_peers),
                     ("c",             counts.completed),
                 ]);
             } else {
                 pipe.hset_multiple(&key, &[
-                    ("s", counts.total_seeds()),
-                    ("p", counts.total_peers()),
+                    ("s", counts.total_seeds() + counts.rtc_seeds),
+                    ("p", counts.total_peers() + counts.rtc_peers),
                     ("c", counts.completed),
                 ]);
             }

@@ -1,6 +1,8 @@
 use crate::config::enums::cluster_mode::ClusterMode;
 use crate::tracker::structs::torrent_tracker::TorrentTracker;
+use crate::udp::enums::response::Response;
 use crate::udp::enums::simple_proxy_protocol::SppParseResult;
+use crate::udp::enums::udp_reply::UdpReply;
 use crate::udp::structs::parse_pool::ParsePool;
 use crate::udp::structs::udp_packet::UdpPacket;
 use crate::udp::structs::udp_server::UdpServer;
@@ -19,17 +21,16 @@ use log::{
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 const BATCH_SIZE: usize = 64;
-const POLL_MIN: Duration = Duration::from_micros(100);
-const POLL_MAX: Duration = Duration::from_millis(1);
 
-impl Default for ParsePool {
-    fn default() -> Self {
-        Self::new(0, 1)
-    }
-}
+/// Replies waiting to be sent, one batch per receive socket: a worker's packets can come from
+/// any of the server's sockets, and one `sendmmsg` goes through one socket.
+#[cfg(target_os = "linux")]
+type PendingSends = Vec<(Arc<tokio::net::UdpSocket>, crate::udp::impls::batch_send::SendBatch)>;
+/// Elsewhere every reply is sent as it is made.
+#[cfg(not(target_os = "linux"))]
+type PendingSends = ();
 
 impl Drop for ParsePool {
     // The last `Arc<ParsePool>` goes away at the end of an async receive loop, and dropping a
@@ -54,6 +55,7 @@ impl ParsePool {
             .unwrap();
         ParsePool {
             payload: Arc::new(ArrayQueue::new(capacity)),
+            notify: Arc::new(tokio::sync::Notify::new()),
             udp_runtime: Some(tokio_udp),
         }
     }
@@ -65,13 +67,15 @@ impl ParsePool {
         let runtime = self.udp_runtime.as_ref().expect("parse pool runtime is only taken on drop");
         for i in 0..threads {
             let payload = self.payload.clone();
+            let notify = self.notify.clone();
             let tracker_cloned = tracker.clone();
             let mut shutdown_handler = shutdown_handler.clone();
             let proxy_addrs = proxy_addrs.clone();
             runtime.spawn(async move {
                 info!("[UDP] Start Parse Pool thread {i}...");
                 let mut batch: Vec<UdpPacket> = Vec::with_capacity(BATCH_SIZE);
-                let mut poll_interval = POLL_MIN;
+                #[allow(clippy::let_unit_value)]
+                let mut sends: PendingSends = Default::default();
                 loop {
                     loop {
                         while batch.len() < BATCH_SIZE {
@@ -84,7 +88,12 @@ impl ParsePool {
                         if batch.is_empty() {
                             break;
                         }
-                        poll_interval = POLL_MIN;
+                        // A receiver wakes one worker per batch it queues; one that finds more
+                        // than a batch waiting passes the wakeup on, so a burst spreads across
+                        // the workers instead of being drained by a single one.
+                        if batch.len() == BATCH_SIZE && !payload.is_empty() {
+                            notify.notify_one();
+                        }
                         for packet in batch.drain(..) {
                             if is_slave_mode {
                                 Self::handle_slave_forward(
@@ -110,18 +119,14 @@ impl ParsePool {
                                 if let Some(response) = UdpServer::handle_packet(
                                     effective_addr,
                                     payload_slice,
-                                    tracker_cloned.clone(),
+                                    &tracker_cloned,
                                     payload_ip_allowed
                                 ).await {
-                                    UdpServer::send_response(
-                                        tracker_cloned.clone(),
-                                        packet.reply.clone(),
-                                        packet.remote_addr,
-                                        response
-                                    ).await;
+                                    Self::queue_reply(&tracker_cloned, &mut sends, packet.reply, packet.remote_addr, response).await;
                                 }
                             }
                         }
+                        Self::flush_replies(&mut sends).await;
                         if shutdown_handler.has_changed().unwrap_or(true) {
                             info!("[UDP] Shutting down the Parse Pool thread {i}...");
                             return;
@@ -133,14 +138,55 @@ impl ParsePool {
                             info!("[UDP] Shutting down the Parse Pool thread {i}...");
                             return;
                         }
-                        _ = tokio::time::sleep(poll_interval) => {
-                            poll_interval = (poll_interval * 2).min(POLL_MAX);
-                        }
+                        () = notify.notified() => {}
                     }
                 }
             });
         }
     }
+
+    /// Encodes a reply into the batch of its socket, sending that batch first when it is full.
+    #[cfg(target_os = "linux")]
+    async fn queue_reply(tracker: &TorrentTracker, sends: &mut PendingSends, reply: UdpReply, remote_addr: SocketAddr, response: Response) {
+        let socket = match reply {
+            UdpReply::Socket(socket) => socket,
+            #[allow(unreachable_patterns)]
+            other => return UdpServer::send_response(tracker, other, remote_addr, response).await,
+        };
+        let index = match sends.iter().position(|(s, _)| Arc::ptr_eq(s, &socket)) {
+            Some(index) => index,
+            None => {
+                sends.push((socket, crate::udp::impls::batch_send::SendBatch::new()));
+                sends.len() - 1
+            }
+        };
+        let (socket, batch) = &mut sends[index];
+        if batch.is_full() {
+            UdpServer::send_batch(socket, batch).await;
+        }
+        if let Err(error) = response.write(batch.push(remote_addr)) {
+            use crate::stats::enums::stats_event::StatsEvent;
+            batch.pop();
+            tracker.update_stats_by_family(remote_addr.ip(), StatsEvent::Udp4InvalidRequest, StatsEvent::Udp6InvalidRequest, 1);
+            debug!("could not write response to bytes: {error}");
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn queue_reply(tracker: &TorrentTracker, _sends: &mut PendingSends, reply: UdpReply, remote_addr: SocketAddr, response: Response) {
+        UdpServer::send_response(tracker, reply, remote_addr, response).await;
+    }
+
+    /// Sends every queued reply.
+    #[cfg(target_os = "linux")]
+    async fn flush_replies(sends: &mut PendingSends) {
+        for (socket, batch) in sends.iter_mut() {
+            UdpServer::send_batch(socket, batch).await;
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn flush_replies(_sends: &mut PendingSends) {}
 
     /// Resolves the effective client address for a datagram carrying a Simple Proxy Protocol
     /// header.

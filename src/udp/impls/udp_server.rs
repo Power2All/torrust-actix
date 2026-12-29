@@ -42,8 +42,7 @@ use socket2::{
     Type
 };
 use std::net::{
-    Ipv4Addr,
-    Ipv6Addr,
+    IpAddr,
     SocketAddr
 };
 use std::sync::{
@@ -52,7 +51,6 @@ use std::sync::{
 };
 use std::time::Duration;
 use tokio::net::UdpSocket;
-use tokio::runtime::Builder;
 
 /// Lifetime of a UDP connection id in seconds. BEP 15 suggests two minutes.
 const CONNECTION_ID_WINDOW_SECS: u64 = 120;
@@ -185,76 +183,68 @@ impl UdpServer {
         let recv_buffer_size = self.recv_buffer_size;
         let send_buffer_size = self.send_buffer_size;
         let reuse_address = self.reuse_address;
-        tokio::task::spawn_blocking(move || {
-            let tokio_udp = Builder::new_multi_thread()
-                .thread_name("udp")
-                .worker_threads(udp_threads)
-                .enable_all()
-                .build()
-                .unwrap();
-            tokio_udp.block_on(async move {
-                #[cfg(windows)]
-                if sockets.is_empty() {
-                    info!("[UDP] receive backend: rio");
-                    let parse_pool_rio = parse_pool_clone.clone();
-                    let rx_rio = rx.clone();
-                    match std::thread::Builder::new()
-                        .name("udp-rio".to_string())
-                        .spawn(move || {
-                            crate::udp::impls::rio_recv::run(bind_address, recv_buffer_size, send_buffer_size, reuse_address, parse_pool_rio, rx_rio);
-                        }) {
-                            Ok(_handle) => {
-                                rx.changed().await.ok();
-                            }
-                            Err(e) => {
-                                log::error!("[UDP] failed to spawn RIO receive thread: {e}");
-                                return;
-                            }
-                        }
-                    return;
-                }
-                let _ = (bind_address, recv_buffer_size, send_buffer_size, reuse_address);
-
-                #[cfg(target_os = "linux")]
-                let use_io_uring = {
-                    let requested = receive_method == UdpReceiveMethod::io_uring;
-                    let available = requested && crate::udp::impls::io_uring_recv::is_available();
-                    if requested && !available {
-                        log::warn!("[UDP] io_uring requested but unavailable (kernel/seccomp); falling back to recvmmsg");
+        // Runs on the runtime `udp_service` spawned it on, which `main` builds with `udp_threads`
+        // workers for this server.
+        #[cfg(windows)]
+        if sockets.is_empty() {
+            info!("[UDP] receive backend: rio");
+            let parse_pool_rio = parse_pool_clone.clone();
+            let rx_rio = rx.clone();
+            match std::thread::Builder::new()
+                .name("udp-rio".to_string())
+                .spawn(move || {
+                    crate::udp::impls::rio_recv::run(bind_address, recv_buffer_size, send_buffer_size, reuse_address, parse_pool_rio, rx_rio);
+                }) {
+                    Ok(_handle) => {
+                        rx.changed().await.ok();
                     }
-                    info!("[UDP] receive backend: {}", if available { "io_uring" } else { "recvmmsg" });
-                    available
-                };
-                #[cfg(not(target_os = "linux"))]
-                let _ = receive_method;
-
-                for index in 0..udp_threads {
-                    let parse_pool_clone = parse_pool_clone.clone();
-                    let socket = sockets[index % sockets.len()].clone();
-                    let rx = rx.clone();
-
-                    #[cfg(target_os = "linux")]
-                    if use_io_uring {
-                        std::thread::Builder::new()
-                            .name(format!("udp-uring-{index}"))
-                            .spawn(move || {
-                                crate::udp::impls::io_uring_recv::run(socket, parse_pool_clone, rx);
-                            })
-                            .expect("failed to spawn io_uring receive thread");
-                    } else {
-                        tokio::spawn(async move {
-                            Self::recv_loop_recvmmsg(socket, parse_pool_clone, rx).await;
-                        });
+                    Err(e) => {
+                        log::error!("[UDP] failed to spawn RIO receive thread: {e}");
+                        return;
                     }
-
-                    #[cfg(not(target_os = "linux"))]
-                    tokio::spawn(async move {
-                        Self::recv_loop(socket, parse_pool_clone, rx).await;
-                    });
                 }
-                rx.changed().await.ok();
+            return;
+        }
+        let _ = (bind_address, recv_buffer_size, send_buffer_size, reuse_address);
+
+        #[cfg(target_os = "linux")]
+        let use_io_uring = {
+            let requested = receive_method == UdpReceiveMethod::io_uring;
+            let available = requested && crate::udp::impls::io_uring_recv::is_available();
+            if requested && !available {
+                log::warn!("[UDP] io_uring requested but unavailable (kernel/seccomp); falling back to recvmmsg");
+            }
+            info!("[UDP] receive backend: {}", if available { "io_uring" } else { "recvmmsg" });
+            available
+        };
+        #[cfg(not(target_os = "linux"))]
+        let _ = receive_method;
+
+        for index in 0..udp_threads {
+            let parse_pool_clone = parse_pool_clone.clone();
+            let socket = sockets[index % sockets.len()].clone();
+            let rx = rx.clone();
+
+            #[cfg(target_os = "linux")]
+            if use_io_uring {
+                std::thread::Builder::new()
+                    .name(format!("udp-uring-{index}"))
+                    .spawn(move || {
+                        crate::udp::impls::io_uring_recv::run(socket, parse_pool_clone, rx);
+                    })
+                    .expect("failed to spawn io_uring receive thread");
+            } else {
+                tokio::spawn(async move {
+                    Self::recv_loop_recvmmsg(socket, parse_pool_clone, rx).await;
+                });
+            }
+
+            #[cfg(not(target_os = "linux"))]
+            tokio::spawn(async move {
+                Self::recv_loop(socket, parse_pool_clone, rx).await;
             });
-        });
+        }
+        rx.changed().await.ok();
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -277,6 +267,7 @@ impl UdpServer {
                         if parse_pool.payload.push(packet).is_err() {
                             debug!("Parse pool queue full, dropping packet");
                         }
+                        parse_pool.notify.notify_one();
                     }
                 }
             }
@@ -324,6 +315,9 @@ impl UdpServer {
                                         }
                                     }
                                 }
+                                if count > 0 {
+                                    parse_pool.notify.notify_one();
+                                }
                                 rounds += 1;
                                 if count < BATCH || rounds >= MAX_DRAIN_ROUNDS {
                                     break;
@@ -339,7 +333,7 @@ impl UdpServer {
     }
 
     /// Encodes a tracker [`Response`] and sends it to the client, logging failures.
-    pub async fn send_response(tracker: Arc<TorrentTracker>, reply: UdpReply, remote_addr: SocketAddr, response: Response) {
+    pub async fn send_response(tracker: &TorrentTracker, reply: UdpReply, remote_addr: SocketAddr, response: Response) {
         debug!("sending response to: {remote_addr:?}");
         match response.write_to_vec() {
             Ok(buffer) => {
@@ -353,6 +347,24 @@ impl UdpServer {
     }
 
     /// Sends a raw datagram to the client via the backend-specific reply channel.
+    /// Sends a batch of replies through `socket` in as few `sendmmsg` calls as it takes, then
+    /// empties it. A reply the kernel refuses (an unreachable destination, say) is dropped, as a
+    /// failed `send_to` was, and the rest still go out.
+    #[cfg(target_os = "linux")]
+    pub async fn send_batch(socket: &UdpSocket, batch: &mut crate::udp::impls::batch_send::SendBatch) {
+        use std::os::unix::io::AsRawFd;
+        let fd = socket.as_raw_fd();
+        let mut start = 0;
+        while start < batch.len() {
+            match socket.async_io(tokio::io::Interest::WRITABLE, || batch.send(fd, start)).await {
+                Ok(0) => break,
+                Ok(sent) => start += sent,
+                Err(_) => start += 1,
+            }
+        }
+        batch.clear();
+    }
+
     pub async fn send_packet(reply: UdpReply, remote_addr: &SocketAddr, payload: &[u8]) {
         match reply {
             UdpReply::Socket(socket) => {
@@ -374,8 +386,8 @@ impl UdpServer {
         context.update(&window.to_be_bytes());
         context.update(&remote_address.port().to_be_bytes());
         match remote_address.ip() {
-            std::net::IpAddr::V4(ipv4) => context.update(&ipv4.octets()),
-            std::net::IpAddr::V6(ipv6) => context.update(&ipv6.octets()),
+            IpAddr::V4(ipv4) => context.update(&ipv4.octets()),
+            IpAddr::V6(ipv6) => context.update(&ipv6.octets()),
         }
         let tag = context.sign();
         let truncated: [u8; 8] = tag.as_ref()[..8].try_into().expect("HMAC-SHA256 tag is 32 bytes");
@@ -412,7 +424,7 @@ impl UdpServer {
     /// `None` means send nothing: a datagram too short to carry a transaction id is no request at
     /// all, and answering it from an unverified source address only turned the tracker into a
     /// (small) reflector, 19 bytes back for 1 in.
-    pub async fn handle_packet(remote_addr: SocketAddr, payload: &[u8], tracker: Arc<TorrentTracker>, use_payload_ip: bool) -> Option<Response> {
+    pub async fn handle_packet(remote_addr: SocketAddr, payload: &[u8], tracker: &TorrentTracker, use_payload_ip: bool) -> Option<Response> {
         // A refused request keeps its reason ("unknown key", "torrent not on whitelist", ...), which
         // all used to go back as "bad request"; only an unparseable one is a bad request.
         let (transaction_id, error) = match Request::from_bytes(payload, MAX_SCRAPE_TORRENTS) {
@@ -422,7 +434,7 @@ impl UdpServer {
                     Request::Announce(announce_request) => announce_request.transaction_id,
                     Request::Scrape(scrape_request) => scrape_request.transaction_id,
                 };
-                match UdpServer::handle_request(request, remote_addr, tracker.clone(), use_payload_ip).await {
+                match UdpServer::handle_request(request, remote_addr, tracker, use_payload_ip).await {
                     Ok(response) => return Some(response),
                     Err(e) => {
                         tracker.update_stats_by_family(remote_addr.ip(), StatsEvent::Udp4InvalidRequest, StatsEvent::Udp6InvalidRequest, 1);
@@ -433,8 +445,8 @@ impl UdpServer {
             Err(error) => {
                 tracker.update_stats_by_family(remote_addr.ip(), StatsEvent::Udp4BadRequest, StatsEvent::Udp6BadRequest, 1);
                 match error {
-                    RequestParseError::Sendable { transaction_id, .. } => (transaction_id, ServerError::BadRequest),
-                    RequestParseError::Unsendable { .. } => return None,
+                    RequestParseError::Sendable { transaction_id } => (transaction_id, ServerError::BadRequest),
+                    RequestParseError::Unsendable => return None,
                 }
             }
         };
@@ -447,7 +459,7 @@ impl UdpServer {
     /// # Errors
     ///
     /// Returns a [`ServerError`] describing why the request was refused.
-    pub async fn handle_request(request: Request, remote_addr: SocketAddr, tracker: Arc<TorrentTracker>, use_payload_ip: bool) -> Result<Response, ServerError> {
+    pub async fn handle_request(request: Request, remote_addr: SocketAddr, tracker: &TorrentTracker, use_payload_ip: bool) -> Result<Response, ServerError> {
         // Gated like every other instrumented site: the tag values below allocate five Strings
         // per datagram (one of them a hex encode of the info-hash), which is not something the
         // UDP hot path should pay for when nothing is collecting traces.
@@ -493,7 +505,7 @@ impl UdpServer {
     /// # Errors
     ///
     /// Currently infallible; kept as `Result` for interface symmetry.
-    pub async fn handle_udp_connect(remote_addr: SocketAddr, request: &ConnectRequest, tracker: Arc<TorrentTracker>) -> Result<Response, ServerError> {
+    pub async fn handle_udp_connect(remote_addr: SocketAddr, request: &ConnectRequest, tracker: &TorrentTracker) -> Result<Response, ServerError> {
         let connection_id = UdpServer::get_connection_id(&remote_addr).await;
         let response = Response::from(ConnectResponse {
             transaction_id: request.transaction_id,
@@ -509,7 +521,7 @@ impl UdpServer {
     /// # Errors
     ///
     /// Returns a [`ServerError`] when access rules reject the request or the swarm update fails.
-    pub async fn handle_udp_announce(remote_addr: SocketAddr, request: &AnnounceRequest, tracker: Arc<TorrentTracker>, use_payload_ip: bool) -> Result<Response, ServerError> {
+    pub async fn handle_udp_announce(remote_addr: SocketAddr, request: &AnnounceRequest, tracker: &TorrentTracker, use_payload_ip: bool) -> Result<Response, ServerError> {
         if !Self::connection_id_valid(&remote_addr, request.connection_id) {
             debug!("[UDP ERROR] Invalid connection id from {remote_addr}");
             return Err(ServerError::InvalidConnectionId);
@@ -517,18 +529,18 @@ impl UdpServer {
         let config = &tracker.config.tracker_config;
         let effective_remote_addr = if use_payload_ip {
             if let Some(payload_ip) = request.ip_address {
-                SocketAddr::new(std::net::IpAddr::V4(payload_ip), remote_addr.port())
+                SocketAddr::new(IpAddr::V4(payload_ip), remote_addr.port())
             } else {
                 remote_addr
             }
         } else {
             remote_addr
         };
-        if config.whitelist_enabled && !tracker.check_whitelist(InfoHash(request.info_hash.0)) {
+        if config.whitelist_enabled && !tracker.whitelist.check(InfoHash(request.info_hash.0)) {
             debug!("[UDP ERROR] Torrent Not Whitelisted");
             return Err(ServerError::TorrentNotWhitelisted);
         }
-        if config.blacklist_enabled && tracker.check_blacklist(InfoHash(request.info_hash.0)) {
+        if config.blacklist_enabled && tracker.blacklist.check(InfoHash(request.info_hash.0)) {
             debug!("[UDP ERROR] Torrent Blacklisted");
             return Err(ServerError::TorrentBlacklisted);
         }
@@ -539,18 +551,14 @@ impl UdpServer {
                 debug!("[UDP ERROR] Unknown Key - path too short");
                 return Err(ServerError::UnknownKey);
             };
-            match hex::decode(key_hex) {
-                Ok(result) if result.len() >= 20 => {
-                    let key: [u8; 20] = result[..20].try_into().expect("length checked above");
-                    if !tracker.check_key(InfoHash::from(key)) {
-                        debug!("[UDP ERROR] Unknown Key");
-                        return Err(ServerError::UnknownKey);
-                    }
-                }
-                _ => {
-                    debug!("[UDP ERROR] Unknown Key - not valid hex");
-                    return Err(ServerError::UnknownKey);
-                }
+            // 40 hex characters decode to exactly 20 bytes.
+            let Some(key) = hex::decode(key_hex).ok().and_then(|bytes| <[u8; 20]>::try_from(bytes).ok()) else {
+                debug!("[UDP ERROR] Unknown Key - not valid hex");
+                return Err(ServerError::UnknownKey);
+            };
+            if !tracker.check_key(InfoHash::from(key)) {
+                debug!("[UDP ERROR] Unknown Key");
+                return Err(ServerError::UnknownKey);
             }
         }
         let user_key = if config.users_enabled {
@@ -600,7 +608,6 @@ impl UdpServer {
             numwant: want as u64,
             rtctorrent: None,
             rtcoffer: None,
-            rtcrequest: None,
             rtcanswer: None,
             rtcanswerfor: None,
         };
@@ -612,63 +619,31 @@ impl UdpServer {
             }
         };
         let self_peer_id = PeerId(request.peer_id.0);
-        let mut peers: Vec<ResponsePeer<Ipv4Addr>> = Vec::with_capacity(want);
-        let mut peers6: Vec<ResponsePeer<Ipv6Addr>> = Vec::with_capacity(want);
-        if request.bytes_left.0 != 0 {
-            if effective_remote_addr.is_ipv4() {
-                for torrent_peer in &torrent.seeds {
-                    if peers.len() >= want { break; }
-                    if torrent_peer.peer_id == self_peer_id { continue; }
-                    if let std::net::IpAddr::V4(ip) = torrent_peer.peer_addr.ip() {
-                        peers.push(ResponsePeer { ip_address: ip, port: Port(torrent_peer.peer_addr.port()) });
-                    }
-                }
-            } else {
-                for torrent_peer in &torrent.seeds_ipv6 {
-                    if peers6.len() >= want { break; }
-                    if torrent_peer.peer_id == self_peer_id { continue; }
-                    if let std::net::IpAddr::V6(ip) = torrent_peer.peer_addr.ip() {
-                        peers6.push(ResponsePeer { ip_address: ip, port: Port(torrent_peer.peer_addr.port()) });
-                    }
-                }
-            }
-        }
-        if effective_remote_addr.is_ipv4() {
-            for torrent_peer in &torrent.peers {
-                if peers.len() >= want { break; }
-                if torrent_peer.peer_id == self_peer_id { continue; }
-                if let std::net::IpAddr::V4(ip) = torrent_peer.peer_addr.ip() {
-                    peers.push(ResponsePeer { ip_address: ip, port: Port(torrent_peer.peer_addr.port()) });
-                }
-            }
+        // The client's address family only, seeds first unless the client is a seed itself,
+        // never the client, at most `want`.
+        let (seeds, peers) = if effective_remote_addr.is_ipv4() {
+            (&torrent.seeds, &torrent.peers)
         } else {
-            for torrent_peer in &torrent.peers_ipv6 {
-                if peers6.len() >= want { break; }
-                if torrent_peer.peer_id == self_peer_id { continue; }
-                if let std::net::IpAddr::V6(ip) = torrent_peer.peer_addr.ip() {
-                    peers6.push(ResponsePeer { ip_address: ip, port: Port(torrent_peer.peer_addr.port()) });
-                }
-            }
-        }
-        let request_interval = config.request_interval as i32;
-        let leechers = torrent.counts.total_peers() as i32;
-        let seeders = torrent.counts.total_seeds() as i32;
+            (&torrent.seeds_ipv6, &torrent.peers_ipv6)
+        };
+        let seeds: &[_] = if request.bytes_left.0 != 0 { seeds } else { &[] };
+        let chosen = seeds.iter().chain(peers).filter(|peer| peer.peer_id != self_peer_id).map(|peer| peer.peer_addr);
+        let announce_interval = AnnounceInterval(config.request_interval as i32);
+        let leechers = NumberOfPeers(torrent.counts.total_peers() as i32);
+        let seeders = NumberOfPeers(torrent.counts.total_seeds() as i32);
+        let transaction_id = request.transaction_id;
         let response = if effective_remote_addr.is_ipv6() {
-            Response::from(AnnounceResponse {
-                transaction_id: request.transaction_id,
-                announce_interval: AnnounceInterval(request_interval),
-                leechers: NumberOfPeers(leechers),
-                seeders: NumberOfPeers(seeders),
-                peers: peers6,
-            })
+            let peers = chosen.filter_map(|addr| match addr.ip() {
+                IpAddr::V6(ip_address) => Some(ResponsePeer { ip_address, port: Port(addr.port()) }),
+                IpAddr::V4(_) => None,
+            }).take(want).collect();
+            Response::from(AnnounceResponse { transaction_id, announce_interval, leechers, seeders, peers })
         } else {
-            Response::from(AnnounceResponse {
-                transaction_id: request.transaction_id,
-                announce_interval: AnnounceInterval(request_interval),
-                leechers: NumberOfPeers(leechers),
-                seeders: NumberOfPeers(seeders),
-                peers,
-            })
+            let peers = chosen.filter_map(|addr| match addr.ip() {
+                IpAddr::V4(ip_address) => Some(ResponsePeer { ip_address, port: Port(addr.port()) }),
+                IpAddr::V6(_) => None,
+            }).take(want).collect();
+            Response::from(AnnounceResponse { transaction_id, announce_interval, leechers, seeders, peers })
         };
         tracker.update_stats_by_family(remote_addr.ip(), StatsEvent::Udp4AnnouncesHandled, StatsEvent::Udp6AnnouncesHandled, 1);
         Ok(response)
@@ -680,7 +655,7 @@ impl UdpServer {
     /// # Errors
     ///
     /// Currently infallible; kept as `Result` for interface symmetry.
-    pub async fn handle_udp_scrape(remote_addr: SocketAddr, request: &ScrapeRequest, tracker: Arc<TorrentTracker>) -> Result<Response, ServerError> {
+    pub async fn handle_udp_scrape(remote_addr: SocketAddr, request: &ScrapeRequest, tracker: &TorrentTracker) -> Result<Response, ServerError> {
         if !Self::connection_id_valid(&remote_addr, request.connection_id) {
             debug!("[UDP ERROR] Invalid connection id from {remote_addr}");
             return Err(ServerError::InvalidConnectionId);
