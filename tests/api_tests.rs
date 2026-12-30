@@ -273,13 +273,16 @@ async fn test_parse_hex_id_status_strings() {
 async fn test_api_prom_text_layout() {
     let tracker = common::create_test_tracker().await;
     let text = torrust_actix::api::api_stats::api_service_prom_text("torrust", &tracker.get_stats());
-    // 46 metrics in 6 groups, each group opened by a `# HELP` / `# TYPE` pair.
-    assert_eq!(text.lines().count(), 46 + 2 * 6);
+    // 50 metrics in 6 groups, each group opened by a `# HELP` / `# TYPE` pair.
+    assert_eq!(text.lines().count(), 50 + 2 * 6);
     assert_eq!(text.lines().filter(|line| line.starts_with("# HELP ")).count(), 6);
     assert!(text.starts_with("# HELP torrust_gauge torrust gauge metrics\n# TYPE torrust_gauge gauge\ntorrust_gauge{metric=\"torrents\"} "));
     assert!(text.contains("\ntorrust_counter{metric=\"udp4_bad_request\"} "));
     assert!(text.contains("\ntorrust_gauge{metric=\"udp_queue_len\"} "));
     assert!(text.contains("\ntorrust_counter{metric=\"udp_queue_dropped\"} "));
+    assert!(text.contains("\ntorrust_gauge{metric=\"dht_nodes\"} "));
+    assert!(text.contains("\ntorrust_counter{metric=\"dht_queries_handled\"} "));
+    assert!(text.contains("\ntorrust_counter{metric=\"dht_rate_limited\"} "));
     assert!(text.contains("# HELP torrust_counter torrust WebSocket counter metrics\n# TYPE torrust_counter counter\ntorrust_counter{metric=\"ws_connections_active\"} "));
     assert!(text.ends_with("\n"));
 }
@@ -319,5 +322,44 @@ async fn test_certificate_reload_reads_the_body_after_the_token() {
         let resp = call(key.clone(), body).await;
         assert_eq!(resp.status(), 200, "body {body:?}");
         assert_eq!(status(test::read_body(resp).await), "no_certificates");
+    }
+}
+
+#[actix_web::test]
+async fn test_api_keeps_numbers_within_what_the_database_stores() {
+    // One value out of range fails its whole batch of database writes, again at every flush.
+    use torrust_actix::api::api_torrents::api_service_torrent_post;
+    use torrust_actix::api::api_users::api_service_user_post;
+    let tracker = common::create_test_tracker().await;
+    let service_data = Arc::new(ApiServiceData {
+        torrent_tracker: tracker.clone(),
+        api_trackers_config: common::create_test_api_config(),
+    });
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(service_data))
+            .route("/api/torrent/{info_hash}/{completed}", web::post().to(api_service_torrent_post))
+            .route("/api/user/{id}/{key}/{uploaded}/{downloaded}/{completed}/{updated}/{active}", web::post().to(api_service_user_post)),
+    ).await;
+    let token = tracker.config.tracker_config.api_key.clone();
+    let post = |uri: String| test::TestRequest::post().uri(&format!("{uri}?token={token}")).peer_addr("127.0.0.1:0".parse().unwrap()).to_request();
+    let max = u64::MAX;
+
+    let info_hash = common::random_info_hash();
+    let resp = test::call_service(&app, post(format!("/api/torrent/{info_hash}/{max}"))).await;
+    assert!(resp.status().is_success(), "{}", resp.status());
+    assert_eq!(tracker.get_torrent(info_hash).unwrap().completed, i64::MAX as u64);
+
+    let key = "ab".repeat(20);
+    let uuid = "0b6f1c9e-1d2a-4b3c-8d4e-5f6a7b8c9d0e";
+    let resp = test::call_service(&app, post(format!("/api/user/{uuid}/{key}/{max}/{max}/{max}/{max}/1"))).await;
+    assert!(resp.status().is_success(), "{}", resp.status());
+    let user = tracker.get_users().into_values().next().expect("the user was added");
+    assert_eq!([user.uploaded, user.downloaded, user.completed, user.updated], [i64::MAX as u64; 4]);
+    for (what, uri) in [
+        ("active above 1 (a signed TINYINT in MySQL)", format!("/api/user/{uuid}/{key}/0/0/0/0/200")),
+        ("an id above i64::MAX", format!("/api/user/{max}/{key}/0/0/0/0/1")),
+    ] {
+        assert_eq!(test::call_service(&app, post(uri)).await.status(), 400, "{what}");
     }
 }

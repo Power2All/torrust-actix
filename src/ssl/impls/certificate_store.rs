@@ -115,7 +115,7 @@ impl CertificateStore {
         let certified_key = std::sync::Arc::new(rustls::sign::CertifiedKey::new(tls_certs, signing_key));
         Ok(CertificateBundle {
             certified_key,
-            loaded_at: chrono::Utc::now(),
+            loaded_at: jiff::Timestamp::now(),
             cert_path: cert_path.to_string(),
             key_path: key_path.to_string(),
         })

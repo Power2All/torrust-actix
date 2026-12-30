@@ -160,7 +160,7 @@ pub fn setup_logging(config: &Configuration) {
         .format(move |out, message, record| {
             out.finish(format_args!(
                 "{} [{:width$}][{}] {}",
-                chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.9f"),
+                jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.9f"),
                 colors.color(record.level()),
                 record.target(),
                 message,
@@ -223,6 +223,24 @@ pub fn load_tls(tag: &str, start: &str, store: &Arc<CertificateStore>, server_id
     }
     DynamicCertificateResolver::server_config(store, server_id, cert, key)
         .unwrap_or_else(|e| panic!("[{tag}] Failed to load SSL certificate: {e}"))
+}
+
+/// Writes `data` to `path` for files that hold secrets: owner-only (0600) on Unix, where the
+/// umask's usual 0644 leaves a file readable by every local user. A file that already exists is
+/// made owner-only too, before the secrets go in: one exported by an older version was 0644.
+///
+/// # Errors
+///
+/// Returns the error when the file cannot be opened or written.
+pub fn write_private(path: &str, data: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    std::io::Write::write_all(&mut file, data)
 }
 
 #[cfg(test)]

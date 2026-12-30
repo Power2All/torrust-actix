@@ -13,6 +13,8 @@ use std::time::Duration;
 use torrust_actix::config::enums::cluster_mode::ClusterMode;
 use torrust_actix::tracker::structs::info_hash::InfoHash;
 use torrust_actix::tracker::structs::torrent_tracker::TorrentTracker;
+use torrust_actix::tracker::structs::user_entry_item::UserEntryItem;
+use torrust_actix::tracker::structs::user_id::UserId;
 use torrust_actix::udp::udp::{
     udp_service,
     PROTOCOL_IDENTIFIER,
@@ -187,10 +189,10 @@ fn test_a_slave_forwards_udp_and_http_to_its_master_concurrently() {
                 let query = format!(
                     "info_hash=%01%02%03%04%05%06%07%08%09%10%11%12%13%14%15%16%17%18%19%20&peer_id=-HT0001-{index:012}&port=6881&uploaded=0&downloaded=0&left=0&compact=1"
                 );
-                let response = forward_request(&slave, ProtocolType::Http, RequestType::Announce, IpAddr::V4(Ipv4Addr::new(10, 2, (index >> 8) as u8, index as u8)), 6881, query.into_bytes()).await.expect("forwarded announce");
+                let response = forward_request(&slave, ProtocolType::Http, RequestType::Announce, IpAddr::V4(Ipv4Addr::new(10, 2, (index >> 8) as u8, index as u8)), 6881, query.into_bytes(), (None, None)).await.expect("forwarded announce");
                 assert!(response.payload.starts_with(b"d") && response.payload.windows(8).any(|w| w == b"interval"), "a bencoded announce answer");
                 let scrape = "info_hash=%01%02%03%04%05%06%07%08%09%10%11%12%13%14%15%16%17%18%19%20".as_bytes().to_vec();
-                let response = forward_request(&slave, ProtocolType::Http, RequestType::Scrape, IpAddr::V4(Ipv4Addr::LOCALHOST), 6881, scrape).await.expect("forwarded scrape");
+                let response = forward_request(&slave, ProtocolType::Http, RequestType::Scrape, IpAddr::V4(Ipv4Addr::LOCALHOST), 6881, scrape, (None, None)).await.expect("forwarded scrape");
                 assert!(response.payload.windows(5).any(|w| w == b"files"), "a bencoded scrape answer");
             }));
         }
@@ -201,6 +203,7 @@ fn test_a_slave_forwards_udp_and_http_to_its_master_concurrently() {
     assert_eq!(master.get_stats().tcp4_announces_handled + master.get_stats().tcp6_announces_handled, 0, "forwarded HTTP is counted by the slave, not as HTTP on the master");
     assert_eq!(master.get_stats().seeds, 500, "every forwarded HTTP announce reached the master");
     assert_eq!(SLAVE_CLIENT.in_flight.load(std::sync::atomic::Ordering::Relaxed), 0, "every forwarded request was answered and released");
+
     let slave_stats = slave.get_stats();
     assert_eq!(slave_stats.ws_requests_sent, slave_stats.ws_responses_received);
     assert_eq!(slave_stats.ws_timeouts, 0);
@@ -210,5 +213,119 @@ fn test_a_slave_forwards_udp_and_http_to_its_master_concurrently() {
     if let Ok(udp_runtime) = Arc::try_unwrap(udp_runtime) {
         udp_runtime.shutdown_background();
     }
+    runtime.shutdown_background();
+}
+
+#[test]
+fn test_the_master_stops_reading_a_slave_that_does_not_read_its_answers() {
+    // A slave (or whoever has the token) that sends requests and never reads the answers must
+    // be held back by TCP: past a few batches in flight the master stops reading the socket,
+    // rather than taking every request into a task that waits to send.
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    use torrust_actix::websocket::structs::cluster_request::ClusterRequest;
+    use torrust_actix::websocket::structs::handshake_request::HandshakeRequest;
+    use torrust_actix::websocket::websocket::encode;
+    const REQUESTS: usize = 12_000;
+
+    let cluster_port = free_tcp_port();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+    let config = Arc::new(common::build_test_config(|config| {
+        config.tracker_config.cluster = ClusterMode::master;
+        config.tracker_config.cluster_token = TOKEN.to_string();
+        config.tracker_config.cluster_bind_address = format!("127.0.0.1:{cluster_port}");
+        config.tracker_config.cluster_threads = 2;
+    }));
+    let master = Arc::new(runtime.block_on(TorrentTracker::new(config.clone(), false)));
+    // 72 seeds, so each (non-compact) answer is a few KiB and the answers back up quickly.
+    let info_hash = InfoHash([7; 20]);
+    for i in 0..72u8 {
+        let peer_id = torrust_actix::tracker::structs::peer_id::PeerId([i; 20]);
+        let mut peer = common::create_test_peer(peer_id, IpAddr::V4(Ipv4Addr::new(10, 3, 0, i)), 6881);
+        peer.left = torrust_actix::common::structs::number_of_bytes::NumberOfBytes(0);
+        master.add_torrent_peer(info_hash, peer_id, peer, false);
+    }
+    let sent = runtime.block_on(async {
+        let address: SocketAddr = config.tracker_config.cluster_bind_address.parse().unwrap();
+        let (_handle, server) = websocket_master_service(address, master.clone()).await;
+        tokio::spawn(server);
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}/cluster")).await.unwrap();
+        ws.send(Message::Binary(serde_json::to_vec(&HandshakeRequest::new(TOKEN.to_string(), "greedy".to_string())).unwrap().into())).await.unwrap();
+        let query = format!(
+            "info_hash={}&peer_id=-GR0001-000000000000&port=6881&uploaded=0&downloaded=0&left=1&compact=0&numwant=72&pad={}",
+            "%07".repeat(20), "a".repeat(7000)
+        );
+        let request = ClusterRequest::new(1, ProtocolType::Http, RequestType::Announce, IpAddr::V4(Ipv4Addr::LOCALHOST), 6881, query.into_bytes());
+        let frame = encode(&config.tracker_config.cluster_encoding, &request).unwrap();
+        let mut sent = 0;
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while sent < REQUESTS {
+                ws.send(Message::Binary(frame.clone().into())).await.unwrap();
+                sent += 1;
+            }
+        }).await;
+        sent
+    });
+    assert!(master.get_stats().ws_requests_received > 0, "the master answered at first");
+    assert!(sent < REQUESTS, "the master read all {sent} requests of a slave that reads nothing");
+    runtime.shutdown_background();
+}
+
+#[test]
+fn test_keys_and_users_added_on_the_master_work_through_a_slave_at_once() {
+    // A slave sends the access key and user key along unchecked, and the master checks them: so a
+    // key or user added through the master's API after the slave connected works straight away,
+    // through a slave that never loaded either. Over a real cluster connection, so the new fields
+    // cross the wire.
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    use torrust_actix::websocket::structs::cluster_request::ClusterRequest;
+    use torrust_actix::websocket::structs::cluster_response::ClusterResponse;
+    use torrust_actix::websocket::structs::handshake_request::HandshakeRequest;
+    use torrust_actix::websocket::websocket::{decode, encode};
+
+    let cluster_port = free_tcp_port();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let config = Arc::new(common::build_test_config(|config| {
+        config.tracker_config.cluster = ClusterMode::master;
+        config.tracker_config.cluster_token = TOKEN.to_string();
+        config.tracker_config.cluster_bind_address = format!("127.0.0.1:{cluster_port}");
+        config.tracker_config.cluster_threads = 2;
+        config.tracker_config.keys_enabled = true;
+        config.tracker_config.users_enabled = true;
+    }));
+    let master = Arc::new(runtime.block_on(TorrentTracker::new(config.clone(), false)));
+    let encoding = config.tracker_config.cluster_encoding.clone();
+    let (key, user_id, user_key) = (InfoHash([7; 20]), UserId([5; 20]), UserId([6; 20]));
+    runtime.block_on(async {
+        let address: SocketAddr = config.tracker_config.cluster_bind_address.parse().unwrap();
+        let (_handle, server) = websocket_master_service(address, master.clone()).await;
+        tokio::spawn(server);
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}/cluster")).await.unwrap();
+        ws.send(Message::Binary(serde_json::to_vec(&HandshakeRequest::new(TOKEN.to_string(), "slave".to_string())).unwrap().into())).await.unwrap();
+        ws.next().await.expect("handshake answer").unwrap();
+
+        // Added after the slave connected.
+        master.add_key(key, 0);
+        master.add_user(user_id, UserEntryItem {
+            key: user_key, user_id: Some(5), user_uuid: None, uploaded: 0, downloaded: 0, completed: 0,
+            updated: 0, active: 1, torrents_active: std::collections::BTreeMap::new(),
+        });
+        let mut ask = async |id: u64, key: InfoHash, user: UserId| {
+            let query = "info_hash=%AA%AA%AA%AA%AA%AA%AA%AA%AA%AA%AA%AA%AA%AA%AA%AA%AA%AA%AA%AA&peer_id=-HT0001-user00000001&port=6881&uploaded=0&downloaded=0&left=0&compact=1";
+            let mut request = ClusterRequest::new(id, ProtocolType::Http, RequestType::Announce, IpAddr::V4(Ipv4Addr::new(10, 3, 0, 1)), 6881, query.as_bytes().to_vec());
+            request.key = Some(key.0);
+            request.user = Some(user.0);
+            ws.send(Message::Binary(encode(&encoding, &request).unwrap().into())).await.unwrap();
+            let Message::Binary(frame) = ws.next().await.expect("an answer").unwrap() else { panic!("not a binary frame") };
+            let response: ClusterResponse = decode(&encoding, &frame).unwrap();
+            String::from_utf8_lossy(&response.payload).into_owned()
+        };
+        assert!(ask(1, InfoHash([8; 20]), user_key).await.contains("unknown key"));
+        assert!(ask(2, key, UserId([1; 20])).await.contains("unknown user key"));
+        let answer = ask(3, key, user_key).await;
+        assert!(answer.contains("interval"), "{answer}");
+    });
+    assert!(master.get_user(user_id).unwrap().torrents_active.contains_key(&InfoHash([0xAA; 20])), "the master credited the user");
     runtime.shutdown_background();
 }

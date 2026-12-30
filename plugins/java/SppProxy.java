@@ -113,8 +113,9 @@ public final class SppProxy {
                         continue;
                     }
                     downstream.send(new DatagramPacket(buf, HEADER_SIZE, in.getLength() - HEADER_SIZE, client));
-                } catch (IOException e) {
-                    // The tracker was down for an earlier datagram, or a client is gone.
+                } catch (IOException | RuntimeException e) {
+                    // The tracker was down for an earlier datagram, or a client is gone, or the
+                    // client's address family cannot be sent to (IPv6 on an IPv4-only JVM).
                 }
             }
         }, "spp-replies");

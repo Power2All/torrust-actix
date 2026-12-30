@@ -28,29 +28,9 @@ and the `load_module` line stays the same.
    load_module modules/ngx_stream_js_module.so;
    ```
 
-3. Add a `stream` block next to the `http` block (one per `nginx.conf`):
-
-   ```nginx
-   stream {
-       js_path /etc/nginx/njs/;
-       js_import spp from spp.js;
-
-       upstream torrust_udp {
-           server 127.0.0.1:16969;
-       }
-
-       server {
-           listen 6969 udp reuseport;
-           listen [::]:6969 udp reuseport;
-           proxy_pass torrust_udp;
-           proxy_responses 1;
-           proxy_timeout 10s;
-           js_filter spp.filter;
-       }
-   }
-   ```
-
-   [`nginx.conf`](nginx.conf) is a complete configuration with only this in it.
+3. Copy the `stream` block from [`nginx.conf`](nginx.conf) next to the `http` block (one per
+   `nginx.conf`), with `js_path` set to the directory from step 1. For IPv6, add
+   `listen [::]:6969 udp reuseport;` to its `server`.
 
 4. On the tracker's `[[udp_server]]`, set `simple_proxy_protocol = true` and list the address
    NGINX connects from in `proxy_addresses` (see [the overview](../README.md#the-tracker-side)).
@@ -75,7 +55,10 @@ docker run --rm -v "$PWD":/t:ro nginxinc/nginx-unprivileged:alpine njs -p /t /t/
 * Each client address and port is one stream session; its header is built once, then prepended
   to each of its datagrams.
 * `proxy_responses 1` ends a session at its reply, which is right for BitTorrent's
-  request/reply UDP protocol and keeps NGINX from holding sessions for `proxy_timeout`.
+  request/reply UDP protocol and keeps NGINX from holding sessions for `proxy_timeout`. A request
+  the tracker never answers still holds its session for `proxy_timeout` (2s).
+* `limit_conn spp 64` caps the live sessions of one client address, so a single sender cannot
+  use up `worker_connections`. Raise it if many clients share one address (CGNAT).
 * A reply that does not start with the header is passed on as it is: a BitTorrent UDP reply
   starts with its action (0 to 3), never with the header's `0x56EC`.
 * For many clients, raise `worker_connections` and the open file limit (`worker_rlimit_nofile`):

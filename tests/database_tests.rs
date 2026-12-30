@@ -100,7 +100,7 @@ async fn test_save_and_load_keys() {
     let tracker: Arc<TorrentTracker> = Arc::new(TorrentTracker::new(config, true).await);
     let info_hash = common::random_info_hash();
     let mut keys = BTreeMap::new();
-    keys.insert(info_hash, (chrono::Utc::now().timestamp() + 3600, UpdatesAction::Add));
+    keys.insert(info_hash, (jiff::Timestamp::now().as_second() + 3600, UpdatesAction::Add));
     let save_result: Result<u64, _> = tracker.sqlx.save_keys(tracker.clone(), keys).await;
     assert!(save_result.is_ok(), "Should save keys successfully");
     let load_result: Result<u64, _> = tracker.sqlx.load_keys(tracker.clone()).await;

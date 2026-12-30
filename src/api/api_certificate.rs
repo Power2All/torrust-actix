@@ -69,7 +69,7 @@ pub async fn api_service_certificate_reload(
         match certificate_store.reload_certificate(&server_id) {
             Ok(()) => {
                 let loaded_at = certificate_store
-                    .get_certificate(&server_id).map_or_else(|| "unknown".to_string(), |bundle| bundle.loaded_at.to_rfc3339());
+                    .get_certificate(&server_id).map_or_else(|| "unknown".to_string(), |bundle| bundle.loaded_at.to_string());
                 reloaded.push(CertificateReloadResult {
                     server_type: server_id.server_type().to_string(),
                     bind_address: server_id.bind_address().to_string(),
@@ -116,7 +116,7 @@ pub async fn api_service_certificate_status(
                 bind_address: server_id.bind_address().to_string(),
                 cert_path: bundle.cert_path.clone(),
                 key_path: bundle.key_path.clone(),
-                loaded_at: bundle.loaded_at.to_rfc3339(),
+                loaded_at: bundle.loaded_at.to_string(),
             }
         })
         .collect();

@@ -196,23 +196,20 @@ async fn http_service_announce_with_keys(request: HttpRequest, data: Data<Arc<Ht
         return http_bencode(ERR_UNKNOWN_ORIGIN_IP.clone());
     };
     let tracker_config = &data.torrent_tracker.config.tracker_config;
-    if tracker_config.keys_enabled
-        && let Some(value) = http_service_check_key_validation(data.torrent_tracker.clone(), key).await {
-        data.torrent_tracker.update_stats_by_family(ip, StatsEvent::Tcp4Failure, StatsEvent::Tcp6Failure, 1);
-        return value;
-    }
-    if tracker_config.users_enabled && let Some(user_key) = user_key {
-        match http_service_check_user_key_validation(data.torrent_tracker.clone(), user_key).await {
-            Ok(user_id) => {
-                return http_service_announce_handler(request, ip, data.torrent_tracker.clone(), Some(user_id), data.http_trackers_config.rtctorrent).await;
-            }
-            Err(response) => {
-                data.torrent_tracker.update_stats_by_family(ip, StatsEvent::Tcp4Failure, StatsEvent::Tcp6Failure, 1);
-                return *response;
-            }
-        }
-    }
-    http_service_announce_handler(request, ip, data.torrent_tracker.clone(), None, data.http_trackers_config.rtctorrent).await
+    let tracker = &data.torrent_tracker;
+    let fail = |body: &[u8]| {
+        tracker.update_stats_by_family(ip, StatsEvent::Tcp4Failure, StatsEvent::Tcp6Failure, 1);
+        http_bencode(body.to_vec())
+    };
+    let key = match tracker_config.keys_enabled.then(|| http_check_key(tracker, &key)).transpose() {
+        Ok(key) => key,
+        Err(body) => return fail(body),
+    };
+    let user = match user_key.filter(|_| tracker_config.users_enabled).map(|user_key| http_check_user_key(tracker, &user_key)).transpose() {
+        Ok(user) => user,
+        Err(body) => return fail(body),
+    };
+    http_service_announce_handler(request, ip, tracker.clone(), user, key, data.http_trackers_config.rtctorrent).await
 }
 
 /// `GET /announce` — plain announce without any key.
@@ -227,7 +224,7 @@ pub async fn http_service_announce(request: HttpRequest, data: Data<Arc<HttpServ
         data.torrent_tracker.update_stats_by_family(ip, StatsEvent::Tcp4Failure, StatsEvent::Tcp6Failure, 1);
         return http_bencode(ERR_MISSING_KEY.clone());
     }
-    http_service_announce_handler(request, ip, data.torrent_tracker.clone(), None, data.http_trackers_config.rtctorrent).await
+    http_service_announce_handler(request, ip, data.torrent_tracker.clone(), None, None, data.http_trackers_config.rtctorrent).await
 }
 
 /// The peer list of a BitTorrent announce response for a client at `client_ip`: up to `numwant`
@@ -271,12 +268,12 @@ pub fn http_announce_peers(entry: &AnnounceEntry, announce: &AnnounceQueryReques
 pub fn http_announce_rtc(tracker: &TorrentTracker, entry: &AnnounceEntry, announce: &AnnounceQueryRequest) -> (BencodeMut<'static>, BencodeMut<'static>) {
     let mut offers = ben_list!();
     if let Some(list) = offers.list_mut() {
-        // Capped by `numwant` (1..=72) like a BitTorrent peer list: up to 128 offers of up to
-        // 8 KiB each went out to every leecher, while the client dials at most 8 per round.
+        // At most 10 offers, fewer with a smaller `numwant`: each is up to 8 KiB, and the client
+        // dials at most 8 per round.
         let chosen = entry.rtc_seeds.iter()
             .filter(|(peer_id, _)| **peer_id != announce.peer_id)
             .filter_map(|(peer_id, peer)| Some((peer_id, peer.rtc_sdp_offer().filter(|offer| !offer.is_empty())?)))
-            .take(announce.numwant as usize);
+            .take((announce.numwant as usize).min(MAX_RTC_OFFERS));
         for (peer_id, offer) in chosen {
             list.push(ben_map! {
                 "peer_id" => ben_bytes!(peer_id.0.to_vec()),
@@ -286,7 +283,7 @@ pub fn http_announce_rtc(tracker: &TorrentTracker, entry: &AnnounceEntry, announ
     }
     let mut answers = ben_list!();
     if let Some(list) = answers.list_mut() {
-        for (answerer_peer_id, sdp_answer) in tracker.take_rtc_pending_answers(announce.info_hash, announce.peer_id) {
+        for (answerer_peer_id, sdp_answer) in tracker.take_rtc_pending_answers(announce.info_hash, announce.peer_id, announce.remote_addr, announce.key) {
             list.push(ben_map! {
                 "peer_id" => ben_bytes!(answerer_peer_id.0.to_vec()),
                 "sdp_answer" => ben_bytes!(sdp_answer.into_bytes())
@@ -295,6 +292,9 @@ pub fn http_announce_rtc(tracker: &TorrentTracker, entry: &AnnounceEntry, announ
     }
     (offers, answers)
 }
+
+/// Most SDP offers in one RtcTorrent announce reply.
+pub const MAX_RTC_OFFERS: usize = 10;
 
 /// A bencoded `failure reason` dictionary, the error answer of an announce or scrape.
 pub fn bencode_failure(reason: &str) -> Vec<u8> {
@@ -308,14 +308,14 @@ fn http_bencode(body: Vec<u8>) -> HttpResponse {
 
 /// Slave mode: forwards the request to the cluster master and relays its answer, or the cluster
 /// error (counted as a failure).
-async fn http_forward(request: &HttpRequest, ip: IpAddr, data: &Arc<TorrentTracker>, request_type: RequestType) -> HttpResponse {
+async fn http_forward(request: &HttpRequest, ip: IpAddr, data: &Arc<TorrentTracker>, request_type: RequestType, keys: (Option<InfoHash>, Option<UserId>)) -> HttpResponse {
     let protocol = if request.connection_info().scheme() == "https" {
         ProtocolType::Https
     } else {
         ProtocolType::Http
     };
     let client_port = request.peer_addr().map_or(0, |a| a.port());
-    match forward_request(data, protocol, request_type, ip, client_port, request.query_string().as_bytes().to_vec()).await {
+    match forward_request(data, protocol, request_type, ip, client_port, request.query_string().as_bytes().to_vec(), keys).await {
         Ok(response) => http_bencode(response.payload),
         Err(e) => {
             data.update_stats_by_family(ip, StatsEvent::Tcp4Failure, StatsEvent::Tcp6Failure, 1);
@@ -344,7 +344,10 @@ pub fn http_peer_dict(peer: &ResponsePeer, no_peer_id: bool) -> BencodeMut<'stat
 /// parsed and validated, whitelist/blacklist rules applied, the swarm updated via
 /// [`TorrentTracker::handle_announce`], and a bencoded response built: compact peer
 /// strings, a dictionary peer list, or an RtcTorrent offer/answer exchange.
-pub async fn http_service_announce_handler(request: HttpRequest, ip: IpAddr, data: Arc<TorrentTracker>, user_key: Option<UserId>, rtctorrent_enabled: bool) -> HttpResponse
+///
+/// `user_key` is the user to credit, and `key` the access key, as [`http_check_user_key`] and
+/// [`http_check_key`] give them: on a slave, the keys themselves, which the master checks.
+pub async fn http_service_announce_handler(request: HttpRequest, ip: IpAddr, data: Arc<TorrentTracker>, user_key: Option<UserId>, key: Option<InfoHash>, rtctorrent_enabled: bool) -> HttpResponse
 {
     // Every announce route ends up here. `/announce`, and `/{key}/announce` with keys enabled,
     // arrive without a user key; with users enabled they must be refused, as UDP already does.
@@ -375,7 +378,7 @@ pub async fn http_service_announce_handler(request: HttpRequest, ip: IpAddr, dat
     // `rtctorrent` setting, and its websocket drops the whole cluster link on an oversized frame,
     // which `parse_query`'s length cap now rules out.
     if data.config.tracker_config.cluster == ClusterMode::slave {
-        return http_forward(&request, ip, &data, RequestType::Announce).await;
+        return http_forward(&request, ip, &data, RequestType::Announce, (key, user_key)).await;
     }
     let tracker_config = &data.config.tracker_config;
     if tracker_config.whitelist_enabled && !data.whitelist.check(announce_unwrapped.info_hash) {
@@ -438,19 +441,19 @@ pub async fn http_service_scrape_key(request: HttpRequest, path: web::Path<Strin
         return http_bencode(ERR_UNKNOWN_ORIGIN_IP.clone());
     };
     debug!("[DEBUG] Request from {ip}: Scrape with Key");
-    if data.torrent_tracker.config.tracker_config.keys_enabled {
-        let key = path.into_inner();
-        let key_check = http_service_check_key_validation(data.torrent_tracker.clone(), key).await;
-        if let Some(value) = key_check { return value; }
-    }
-    http_service_scrape_handler(request, ip, data.torrent_tracker.clone()).await
+    let tracker = &data.torrent_tracker;
+    let key = match tracker.config.tracker_config.keys_enabled.then(|| http_check_key(tracker, &path.into_inner())).transpose() {
+        Ok(key) => key,
+        Err(body) => return http_bencode(body.to_vec()),
+    };
+    http_service_scrape_handler(request, ip, tracker.clone(), key).await
 }
 
 /// Core scrape logic shared by the scrape routes.
 ///
 /// In slave cluster mode the request is forwarded to the master; otherwise returns the
 /// bencoded `files` dictionary with seed/completed/leech counts per requested info-hash.
-pub async fn http_service_scrape_handler(request: HttpRequest, ip: IpAddr, data: Arc<TorrentTracker>) -> HttpResponse
+pub async fn http_service_scrape_handler(request: HttpRequest, ip: IpAddr, data: Arc<TorrentTracker>, key: Option<InfoHash>) -> HttpResponse
 {
     let query_map = match parse_query(Some(request.query_string())) {
         Ok(result) => result,
@@ -462,7 +465,7 @@ pub async fn http_service_scrape_handler(request: HttpRequest, ip: IpAddr, data:
     // Parsed first so the length cap applies before forwarding too: the master's websocket drops
     // the whole cluster link on an oversized frame.
     if data.config.tracker_config.cluster == ClusterMode::slave {
-        return http_forward(&request, ip, &data, RequestType::Scrape).await;
+        return http_forward(&request, ip, &data, RequestType::Scrape, (key, None)).await;
     }
     let scrape = match data.validate_scrape(query_map).await {
         Ok(scrape) => scrape,
@@ -503,7 +506,7 @@ pub async fn http_service_scrape(request: HttpRequest, data: Data<Arc<HttpServic
         data.torrent_tracker.update_stats_by_family(ip, StatsEvent::Tcp4Failure, StatsEvent::Tcp6Failure, 1);
         return http_bencode(ERR_MISSING_KEY.clone());
     }
-    http_service_scrape_handler(request, ip, data.torrent_tracker.clone()).await
+    http_service_scrape_handler(request, ip, data.torrent_tracker.clone(), None).await
 }
 
 /// Catch-all handler returning a bencoded `unknown request` failure with HTTP 404.
@@ -525,7 +528,9 @@ pub async fn http_service_not_found(request: HttpRequest, data: Data<Arc<HttpSer
 /// Returns `None` when no peer address is available.
 pub fn retrieve_remote_ip(request: &HttpRequest, trusted_proxies: bool, trusted_proxy_addrs: &[IpAddr], real_ip: &str) -> Option<IpAddr>
 {
-    let origin_ip = request.peer_addr().map(|addr| addr.ip())?;
+    // An IPv4 client of a `[::]` listener arrives IPv4-mapped: compared, stored and answered as
+    // the IPv4 address it is.
+    let origin_ip = request.peer_addr().map(|addr| addr.ip().to_canonical())?;
     if !trusted_proxies {
         return Some(origin_ip);
     }
@@ -540,7 +545,7 @@ pub fn retrieve_remote_ip(request: &HttpRequest, trusted_proxies: bool, trusted_
             // Without an allowlist a proxy is indistinguishable from a client, so private
             // address claims are refused; a configured proxy may legitimately forward them.
             validate_remote_ip(ip_str, explicit_proxies).ok()?;
-            IpAddr::from_str(ip_str).ok()
+            IpAddr::from_str(ip_str).ok().map(|ip| ip.to_canonical())
         })
         .or(Some(origin_ip))
 }
@@ -557,34 +562,35 @@ pub fn http_validate_ip(request: &HttpRequest, data: &HttpServiceData, handled_v
     Some(ip)
 }
 
-/// Validates a 40-character hex access key against the key table.
-///
-/// Returns `None` when the key is valid, or `Some(response)` with the bencoded error to send.
-pub async fn http_service_check_key_validation(data: Arc<TorrentTracker>, key: String) -> Option<HttpResponse>
-{
-    let Ok(key) = key.parse::<InfoHash>() else {
-        return Some(http_bencode(ERR_INVALID_KEY.clone()));
-    };
-    if !data.check_key(key) {
-        return Some(http_bencode(ERR_UNKNOWN_KEY.clone()));
-    }
-    None
-}
-
-/// Validates a 40-character hex user key and resolves it to a [`UserId`].
+/// Parses a 40-character hex access key and checks it against the key list. A slave only parses
+/// it: its master checks it against its own list, which a slave may not have loaded and which keys
+/// added through the master's API never reach.
 ///
 /// # Errors
 ///
-/// Returns the bencoded error response when the key is malformed or unknown.
-pub async fn http_service_check_user_key_validation(data: Arc<TorrentTracker>, user_key: String) -> Result<UserId, Box<HttpResponse>>
-{
-    let Ok(user_key) = user_key.parse::<UserId>() else {
-        return Err(Box::new(http_bencode(ERR_INVALID_USER_KEY.clone())));
-    };
+/// Returns the bencoded failure when the key is malformed or unknown.
+pub fn http_check_key(tracker: &TorrentTracker, key: &str) -> Result<InfoHash, &'static [u8]> {
+    let key = key.parse::<InfoHash>().map_err(|_| ERR_INVALID_KEY.as_slice())?;
+    if tracker.config.tracker_config.cluster != ClusterMode::slave && !tracker.check_key(key) {
+        return Err(&ERR_UNKNOWN_KEY);
+    }
+    Ok(key)
+}
+
+/// Parses a 40-character hex user key and resolves it to the user's id. A slave returns the key
+/// itself, for its master to resolve: see [`http_check_key`].
+///
+/// # Errors
+///
+/// Returns the bencoded failure when the key is malformed or unknown.
+pub fn http_check_user_key(tracker: &TorrentTracker, user_key: &str) -> Result<UserId, &'static [u8]> {
+    let user_key = user_key.parse::<UserId>().map_err(|_| ERR_INVALID_USER_KEY.as_slice())?;
+    if tracker.config.tracker_config.cluster == ClusterMode::slave {
+        return Ok(user_key);
+    }
     // Users are stored under their id hash, not their announce key: returning the key itself made
     // every HTTP announce credit a user that does not exist, so HTTP never recorded user stats.
-    data.check_user_key(user_key)
-        .ok_or_else(|| Box::new(http_bencode(ERR_UNKNOWN_USER_KEY.clone())))
+    tracker.check_user_key(user_key).ok_or(&ERR_UNKNOWN_USER_KEY)
 }
 
 /// Windows-only sanity check that a TCP bind address is available before spawning the server.

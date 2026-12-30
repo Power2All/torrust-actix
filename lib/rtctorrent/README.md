@@ -202,9 +202,6 @@ torrents:
 >
 > # systemd — set Restart=on-success in the [Service] section
 > ```
->
-> If you need true in-process reload without a process manager, use the
-> **Rust seeder** (`rtc-seed`) instead — it fully restarts tasks in-process.
 
 ---
 
@@ -258,101 +255,13 @@ torrents:
 
 - `parseMagnet()` detects `xt=urn:btmh:1220…` automatically
 - `parseTorrentFile()` detects v2/hybrid by the presence of `file tree` / `meta version: 2`
-- SHA-256 Merkle piece verification is **not yet implemented** (pure v2 pieces are accepted without hash check — future work)
-
----
-
-## Rust Native Seeder (`rtc-seed`)
-
-A pure-Rust alternative to the Node.js seeder — no Node.js required. Located in `lib/rtc-seed/`.
-
-### Build
-
-```bash
-# From the repository root
-cargo build -p rtc-seed --release
-```
-
-### Usage
-
-```bash
-# Single-torrent
-rtc-seed [--tracker <url>] ... [--torrent-file <path>] [--magnet <uri>] \
-         [--name <name>] [--out <file.torrent>] [--webseed <url>] [--ice <url>] \
-         <file1> [<file2> ...]
-
-# Multi-torrent (same YAML format as the Node.js seeder above)
-rtc-seed --torrents /path/to/torrents.yaml
-```
-
-**Examples:**
-
-```bash
-# Seed a single file (no tracker)
-rtc-seed /path/to/movie.mp4
-
-# Seed to a tracker
-rtc-seed --tracker http://mytracker:6969/announce /path/to/movie.mp4
-
-# Seed to multiple trackers (BEP-12)
-rtc-seed \
-  --tracker http://tracker1.example.com/announce \
-  --tracker http://tracker2.example.com/announce \
-  /path/to/movie.mp4
-
-# Re-seed from an existing .torrent (no re-hashing)
-rtc-seed --torrent-file movie.torrent
-
-# Seed using a magnet URI (tracker from magnet)
-rtc-seed --magnet "magnet:?xt=urn:btih:...&tr=..." /path/to/movie.mp4
-
-# Seed multiple torrents from a YAML file
-rtc-seed --torrents /etc/rtc-seed/torrents.yaml
-
-# Run directly from the workspace without installing
-cargo run -p rtc-seed -- --tracker http://127.0.0.1:6969/announce /path/to/movie.mp4
-cargo run -p rtc-seed -- --torrents /path/to/torrents.yaml
-```
-
-In multi-torrent mode the Rust seeder performs **true in-process reload** — the process
-stays alive and all seeder tasks are restarted without any process exit:
-
-| Platform | Trigger | Result |
-|---|---|---|
-| Linux / macOS | `kill -HUP <pid>` | Tasks abort, YAML re-read, new tasks start |
-| Windows + all | Save the YAML file | Same — file mtime polled every 2 s |
-| Any | `Ctrl+C` | Clean shutdown |
-
-This is possible because each torrent runs as a `tokio::spawn` task that can be
-`.abort()`ed cleanly. No process manager is required for reload. This is the key
-advantage over the Node.js seeder, which must exit and be restarted by a process manager.
-
-Expected output:
-
-```
-=== RtcTorrent Seeder (Rust native) ===
-Tracker : http://127.0.0.1:6969/announce
-Files   : /path/to/movie.mp4
-
-Creating torrent (hashing pieces)… done.
-
-Saved : movie.torrent
-Hash  : 35a3e807d020...
-
-Magnet URI:
-magnet:?xt=urn:btih:35a3e807d020...&dn=movie&tr=http%3A%2F%2F127.0.0.1%3A6969%2Fannounce
-
-Share the magnet URI or the .torrent file with leechers.
-
-Creating WebRTC offer (gathering ICE candidates)… done.
-Seeding… (Ctrl+C to stop)
-```
+- Pure v2 pieces are checked against their SHA-256 merkle root (BEP 52: the file's `piece layers` entry, or its `pieces root` for a one-piece file); a piece that cannot be checked is rejected
 
 ---
 
 ## ⚠️ Localhost Testing — WebRTC mDNS Warning
 
-Modern browsers (Chrome, Edge, Firefox) hide local IP addresses in WebRTC ICE candidates by replacing them with `.local` mDNS hostnames (e.g. `abc123.local`). This is a privacy feature that works fine in production (where a TURN/STUN relay resolves the addresses), but **breaks direct WebRTC connections on localhost** because the Rust seeder (`rtc-seed`) cannot resolve mDNS hostnames.
+Modern browsers (Chrome, Edge, Firefox) hide local IP addresses in WebRTC ICE candidates by replacing them with `.local` mDNS hostnames (e.g. `abc123.local`). This is a privacy feature that works fine in production (where a TURN/STUN relay resolves the addresses), but **breaks direct WebRTC connections on localhost** because a seeder outside the browser cannot resolve mDNS hostnames.
 
 Symptom: the data channel never opens, and you see log messages like:
 ```

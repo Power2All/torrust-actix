@@ -18,3 +18,5 @@ services:
       - "127.0.0.1:8080:8080/tcp" # API: loopback only; publish it wider only behind TLS or a firewall
       - "6969:6969/tcp" # TCP Tracker
       - "6969:6969/udp" # UDP Tracker
+      # - "6881:6881/udp" # DHT bootstrap node, when a [[dht_server]] block is enabled
+      # - "6881:6881/tcp" # and its peer hint, with peer_hint_address set

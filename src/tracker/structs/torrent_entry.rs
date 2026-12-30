@@ -29,7 +29,8 @@ pub struct TorrentEntry {
     pub extra: Option<Box<TorrentEntryExtra>>,
     /// Total number of times this torrent has been fully downloaded.
     pub completed: u64,
-    /// Monotonic timestamp of the last announce that modified this entry.
-    #[serde(with = "serde_millis")]
+    /// Monotonic timestamp of the last announce that modified this entry. Not exported: an
+    /// `Instant` means nothing outside this process.
+    #[serde(skip_serializing)]
     pub updated: Instant
 }

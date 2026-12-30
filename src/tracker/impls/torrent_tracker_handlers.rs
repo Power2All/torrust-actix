@@ -202,14 +202,8 @@ impl TorrentTracker {
                 sdp_answer
             );
         }
-        if let Some(ref sdp_offer) = announce_query.rtcoffer
-            && announce_query.rtctorrent.unwrap_or(false) {
-            data.update_rtc_sdp_offer(
-                announce_query.info_hash,
-                announce_query.peer_id,
-                sdp_offer
-            );
-        }
+        // The offer is stored by `add_torrent_peer` with the rest of the peer, and only when it
+        // accepts the announce: anyone may send another client's peer id.
         let is_persistent = data.config.database_structure.torrents.persistent.unwrap_or(data.config.database.persistent);
         // A user change is queued when something reads it: the database, or the cache (`<prefix>u:<id>`).
         // Torrent changes are queued by `add_torrent_peer` / `remove_torrent_peer` themselves.
@@ -239,6 +233,8 @@ impl TorrentTracker {
                         announce_query.peer_id
                     )
                 } else {
+                    let mut torrent_entry = torrent_entry;
+                    crate::dht::dht::add_peer_hint(&data.config.dht_server, &mut torrent_entry, announce_query.left == 0);
                     torrent_entry
                 };
                 if users_enabled && let Some(user_id) = user_key {
@@ -338,9 +334,15 @@ impl TorrentTracker {
         let transaction = crate::utils::sentry_tracing::start_trace_transaction("handle_scrape", "tracker");
 
         let now = std::time::Instant::now();
+        // A torrent the whitelist or blacklist refuses reports nothing, though it may still be
+        // held (persisted, or listed after its peers came). Zeros rather than leaving it out: a
+        // UDP scrape answer is read by position.
+        let lists = &data.config.tracker_config;
         let result = scrape_query.info_hash.iter()
             .map(|&info_hash| {
-                (info_hash, data.get_torrent_counts(info_hash).unwrap_or_default())
+                let refused = (lists.whitelist_enabled && !data.whitelist.check(info_hash)) || (lists.blacklist_enabled && data.blacklist.check(info_hash));
+                let counts = if refused { TorrentCounts::default() } else { data.get_torrent_counts(info_hash).unwrap_or_default() };
+                (info_hash, counts)
             })
             .collect();
         let elapsed = now.elapsed();

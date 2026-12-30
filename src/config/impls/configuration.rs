@@ -10,6 +10,7 @@ use crate::config::structs::cache_config::CacheConfig;
 use crate::config::structs::configuration::Configuration;
 use crate::config::structs::database_config::DatabaseConfig;
 use crate::config::structs::database_structure_config::DatabaseStructureConfig;
+use crate::config::structs::dht_server_config::DhtServerConfig;
 use crate::config::structs::http_trackers_config::HttpTrackersConfig;
 use crate::config::structs::sentry_config::SentryConfig;
 use crate::config::structs::tracker_config::TrackerConfig;
@@ -22,7 +23,6 @@ use crate::security::security::{
 };
 use clap::ValueEnum;
 use std::env;
-use std::io::Write;
 use std::thread::available_parallelism;
 
 /// Overrides `$field` from the environment variable `$name` when it is set. A string field takes
@@ -157,6 +157,7 @@ impl Configuration {
                     ssl_cert: String::new(),
                 }
             ),
+            dht_server: vec![DhtServerConfig::default()],
         }
     }
     /// Applies `SECTION__FIELD`-style environment variable overrides on top of the loaded
@@ -321,6 +322,14 @@ impl Configuration {
                 };
             }
         }
+        for (dht_iteration, block) in config.dht_server.iter_mut().enumerate() {
+            env_override!(format!("DHT_{dht_iteration}_ENABLED"), block.enabled, bool);
+            env_override!(format!("DHT_{dht_iteration}_BIND_ADDRESS"), block.bind_address);
+            env_override!(format!("DHT_{dht_iteration}_MAX_NODES"), block.max_nodes, num);
+            env_override!(format!("DHT_{dht_iteration}_MAX_QUERIES_PER_NETWORK"), block.max_queries_per_network, num);
+            env_override!(format!("DHT_{dht_iteration}_PEER_HINT_ADDRESS"), block.peer_hint_address);
+            env_override!(format!("DHT_{dht_iteration}_PEER_HINT_ONE_IN"), block.peer_hint_one_in, num);
+        }
         config
     }
 
@@ -330,21 +339,8 @@ impl Configuration {
     ///
     /// Returns a [`ConfigurationError::IOError`] when the file cannot be created or written.
     pub fn save_file(path: &str, data: String) -> Result<(), ConfigurationError> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        // Owner-only: the file holds the API key, the cluster token and the database DSN, which
-        // the umask's usual 0644 left readable by every local user. Applies when it is created.
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        match options.open(path) {
-            Ok(mut file) => {
-                match file.write_all(data.as_ref()) {
-                    Ok(()) => Ok(()),
-                    Err(e) => Err(ConfigurationError::IOError(e))
-                }
-            }
-            Err(e) => Err(ConfigurationError::IOError(e))
-        }
+        // Owner-only: the file holds the API key, the cluster token and the database DSN.
+        crate::common::common::write_private(path, data.as_bytes()).map_err(ConfigurationError::IOError)
     }
 
     /// Parses a configuration from raw TOML bytes.
@@ -525,6 +521,23 @@ impl Configuration {
                 }
             }
         }
+        for (index, dht_server) in config.dht_server.iter().enumerate() {
+            if !dht_server.enabled {
+                assert!(dht_server.peer_hint_address.is_empty(), "[VALIDATE CONFIG] dht_server[{index}] peer_hint_address is set but the node is not enabled: the tracker would hand out a node that does not run");
+                continue;
+            }
+            Self::validate_socket_address(&format!("dht_server[{index}].bind_address"), &dht_server.bind_address);
+            assert!((1..=crate::dht::dht::MAX_NODES_LIMIT).contains(&dht_server.max_nodes), "[VALIDATE CONFIG] dht_server[{index}] max_nodes must be 1 to {}", crate::dht::dht::MAX_NODES_LIMIT);
+            assert!(dht_server.max_queries_per_network > 0, "[VALIDATE CONFIG] dht_server[{index}] max_queries_per_network must be > 0");
+            if !dht_server.peer_hint_address.is_empty() {
+                Self::validate_socket_address(&format!("dht_server[{index}].peer_hint_address"), &dht_server.peer_hint_address);
+                let hint: std::net::SocketAddr = dht_server.peer_hint_address.parse().unwrap();
+                // Every client given it connects there: a private or loopback address would send
+                // them to a host on their own network.
+                assert!(!crate::dht::dht::is_non_public(hint.ip()) && !hint.ip().is_multicast() && hint.port() != 0, "[VALIDATE CONFIG] dht_server[{index}] peer_hint_address must be this node's public address, not {hint}");
+                assert!(dht_server.peer_hint_one_in > 0, "[VALIDATE CONFIG] dht_server[{index}] peer_hint_one_in must be > 0");
+            }
+        }
         Self::validate_tracker(&config);
         Self::validate_sentry(&config);
         Self::validate_cluster(&config);
@@ -637,6 +650,9 @@ impl Configuration {
             ClusterMode::master => {
                 println!("[VALIDATE] Cluster mode: master");
                 assert!(!config.tracker_config.cluster_token.is_empty(), "[VALIDATE CONFIG] Cluster mode 'master' requires 'cluster_token' to be set for authentication");
+                if !validate_api_key_strength(&config.tracker_config.cluster_token) {
+                    eprintln!("[SECURITY WARNING] cluster_token is weak! Anyone reaching the cluster port may guess it. Generate one with: 'head -c 32 /dev/urandom | base64'");
+                }
                 if !config.tracker_config.cluster_ssl {
                     eprintln!("[VALIDATE WARNING] Cluster SSL is disabled - cluster_token will be transmitted in plaintext!");
                 }
@@ -798,7 +814,15 @@ impl Configuration {
         remarks.insert(("api_server", "trusted_proxy_ips"), "# Optional: defaults to [] -- source IPs allowed to set real_ip; empty trusts any sender, which allows IP spoofing");
         remarks.insert(("udp_server", "proxy_addresses"), "# Optional: defaults to [] -- source addresses or CIDR ranges allowed to send a Simple Proxy Protocol header; required with simple_proxy_protocol");
         remarks.insert(("udp_server", "parse_queue_size"), "# Optional: defaults to 16384 -- slots between the receive threads and the workers with io_uring, RIO or in cluster slave mode, preallocated at 312 bytes each (~5 MB)");
+        remarks.insert(("dht_server", "enabled"), "# Optional: defaults to false -- run a BitTorrent DHT bootstrap node (BEP 5): it answers ping, find_node and get_peers with known DHT nodes, and stores no peers");
+        remarks.insert(("dht_server", "bind_address"), "# Optional: defaults to \"0.0.0.0:6881\" -- UDP address; \"[::]:6881\" serves IPv4 and IPv6");
+        remarks.insert(("dht_server", "bootstrap_nodes"), "# Optional: defaults to four public DHT routers -- host:port of nodes to fill the routing table from");
+        remarks.insert(("dht_server", "max_nodes"), "# Optional: defaults to 2000, at most 20000 -- most nodes kept in the routing table, one per network (IPv4 /24, IPv6 /64); on [::] half of them IPv4, half IPv6");
+        remarks.insert(("dht_server", "max_queries_per_network"), "# Optional: defaults to 20 -- packets accepted from one network (IPv4 /24, IPv6 /64) per second; the rest are dropped");
+        remarks.insert(("dht_server", "peer_hint_address"), "# Optional: defaults to \"\" (off) -- this node's public ip:port; the tracker then hands it out as a peer in some announce replies, and the node answers TCP on bind_address with a BitTorrent PORT message, so DHT clients learn of it");
+        remarks.insert(("dht_server", "peer_hint_one_in"), "# Optional: defaults to 100 -- the hint goes into 1 in this many announce replies");
         let mut section_remarks: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        section_remarks.insert("dht_server", "# Optional: omit the [[dht_server]] blocks to run no DHT bootstrap node; add one per address to run several");
         section_remarks.insert("sentry_config", "# Optional section: the entire [sentry_config] block can be omitted (defaults to disabled)");
         section_remarks.insert("database_structure.torrents", "# Optional section: omit to use default table/column names for torrents");
         section_remarks.insert("database_structure.whitelist", "# Optional section: omit to use default table/column names for whitelist");

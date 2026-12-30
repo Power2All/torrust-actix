@@ -27,7 +27,7 @@ impl TorrentTracker {
             .expect("[CERTGEN] Failed to generate self-signed certificate");
         let keyfile = &args.selfsigned_keyfile;
         let certfile = &args.selfsigned_certfile;
-        if let Err(error) = fs::write(keyfile, signing_key.serialize_pem()) {
+        if let Err(error) = crate::common::common::write_private(keyfile, signing_key.serialize_pem().as_bytes()) {
             error!("[CERTGEN] The key file {keyfile} could not be generated!");
             panic!("[CERTGEN] {error}")
         }

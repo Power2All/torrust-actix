@@ -24,6 +24,8 @@ impl ClusterRequest {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as u64,
+            key: None,
+            user: None,
         }
     }
 }

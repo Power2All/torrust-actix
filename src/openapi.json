@@ -3,7 +3,7 @@
   "info": {
     "title": "Torrust-Actix API Debugger",
     "description": "This swagger debugger page, is used for documentation and testing of the Torrust-Actix API service. Use this page to test and see how the API responses on requests, which can be used for your website or application.",
-    "version": "v4.2.26"
+    "version": "v4.3.0"
   },
   "servers": [
     {
@@ -320,6 +320,30 @@
                       "description": "UDP packets dropped because the processing queue (parse_queue_size) was full",
                       "example": 0
                     },
+                    "dht_nodes": {
+                      "type": "integer",
+                      "format": "int64",
+                      "description": "Nodes in the DHT bootstrap node's routing table",
+                      "example": 0
+                    },
+                    "dht_queries_handled": {
+                      "type": "integer",
+                      "format": "int64",
+                      "description": "DHT queries answered (ping, find_node, get_peers)",
+                      "example": 0
+                    },
+                    "dht_bad_request": {
+                      "type": "integer",
+                      "format": "int64",
+                      "description": "DHT packets dropped as malformed, and queries refused (announce_peer, unknown methods)",
+                      "example": 0
+                    },
+                    "dht_rate_limited": {
+                      "type": "integer",
+                      "format": "int64",
+                      "description": "DHT packets dropped by the max_queries_per_network limit",
+                      "example": 0
+                    },
                     "ws_connections_active": {
                       "type": "integer",
                       "format": "int64",
@@ -495,17 +519,15 @@
                         "type": "object",
                         "properties": {
                           "peer_id": {
-                            "type": "object",
-                            "properties": {
-                              "id": {
-                                "type": "string",
-                                "example": "1234567890123456789012345678901234567890"
-                              },
-                              "client": {
-                                "type": "string",
-                                "example": "PicoTorrent"
-                              }
-                            }
+                            "type": "array",
+                            "description": "The peer id's 20 raw bytes",
+                            "items": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 255
+                            },
+                            "minItems": 20,
+                            "maxItems": 20
                           },
                           "peer_addr": {
                             "type": "string",
@@ -540,17 +562,15 @@
                         "type": "object",
                         "properties": {
                           "peer_id": {
-                            "type": "object",
-                            "properties": {
-                              "id": {
-                                "type": "string",
-                                "example": "1234567890123456789012345678901234567890"
-                              },
-                              "client": {
-                                "type": "string",
-                                "example": "PicoTorrent"
-                              }
-                            }
+                            "type": "array",
+                            "description": "The peer id's 20 raw bytes",
+                            "items": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 255
+                            },
+                            "minItems": 20,
+                            "maxItems": 20
                           },
                           "peer_addr": {
                             "type": "string",
@@ -966,17 +986,15 @@
                                 "type": "object",
                                 "properties": {
                                   "peer_id": {
-                                    "type": "object",
-                                    "properties": {
-                                      "id": {
-                                        "type": "string",
-                                        "example": "1234567890123456789012345678901234567890"
-                                      },
-                                      "client": {
-                                        "type": "string",
-                                        "example": "PicoTorrent"
-                                      }
-                                    }
+                                    "type": "array",
+                                    "description": "The peer id's 20 raw bytes",
+                                    "items": {
+                                      "type": "integer",
+                                      "minimum": 0,
+                                      "maximum": 255
+                                    },
+                                    "minItems": 20,
+                                    "maxItems": 20
                                   },
                                   "peer_addr": {
                                     "type": "string",
@@ -1011,17 +1029,15 @@
                                 "type": "object",
                                 "properties": {
                                   "peer_id": {
-                                    "type": "object",
-                                    "properties": {
-                                      "id": {
-                                        "type": "string",
-                                        "example": "1234567890123456789012345678901234567890"
-                                      },
-                                      "client": {
-                                        "type": "string",
-                                        "example": "PicoTorrent"
-                                      }
-                                    }
+                                    "type": "array",
+                                    "description": "The peer id's 20 raw bytes",
+                                    "items": {
+                                      "type": "integer",
+                                      "minimum": 0,
+                                      "maximum": 255
+                                    },
+                                    "minItems": 20,
+                                    "maxItems": 20
                                   },
                                   "peer_addr": {
                                     "type": "string",

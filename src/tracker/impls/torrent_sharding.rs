@@ -1,7 +1,6 @@
 use crate::stats::enums::stats_event::StatsEvent;
 use crate::tracker::enums::updates_action::UpdatesAction;
 use crate::tracker::structs::info_hash::InfoHash;
-use crate::tracker::structs::peer_id::PeerId;
 use crate::tracker::structs::peer_timestamp::PeerTimestamp;
 use crate::tracker::structs::torrent_entry::TorrentEntry;
 use crate::tracker::structs::torrent_sharding::{
@@ -189,13 +188,6 @@ impl TorrentSharding {
         if seeds_removed > 0 || peers_removed > 0 || torrents_removed > 0 {
             info!("[PEERS] Shard: {shard} - Torrents: {torrents_removed} - Seeds: {seeds_removed} - Peers: {peers_removed}");
         }
-    }
-
-    /// Returns `true` when the given peer id is present in any peer map of the torrent.
-    #[inline]
-    pub fn contains_peer(&self, info_hash: InfoHash, peer_id: PeerId) -> bool {
-        self.shard_for(info_hash).read().get(&info_hash)
-            .is_some_and(|entry| entry.read().maps().iter().any(|(map, ..)| map.contains_key(&peer_id)))
     }
 
     /// Borrows the shard holding `info_hash`, without touching a refcount.

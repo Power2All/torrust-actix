@@ -550,7 +550,7 @@ mod websocket_tests {
 
     #[test]
     fn test_cluster_protocol_version() {
-        assert_eq!(CLUSTER_PROTOCOL_VERSION, 1);
+        assert_eq!(CLUSTER_PROTOCOL_VERSION, 2);
     }
 
     #[test]

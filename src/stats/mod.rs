@@ -84,6 +84,14 @@ macro_rules! stats_counters {
             /// Drops in the kernel, before the tracker reads a packet, show as `RcvbufErrors` in
             /// `/proc/net/snmp` instead.
             udp_queue_dropped: UdpQueueDropped,
+            /// Nodes in the DHT bootstrap node's routing table.
+            dht_nodes: DhtNodes,
+            /// DHT queries answered (`ping`, `find_node`, `get_peers`).
+            dht_queries_handled: DhtQueriesHandled,
+            /// DHT packets dropped as malformed, and queries refused (`announce_peer`, unknown methods).
+            dht_bad_request: DhtBadRequest,
+            /// DHT packets dropped by the `max_queries_per_network` limit.
+            dht_rate_limited: DhtRateLimited,
             /// Number of active WebSocket cluster connections.
             ws_connections_active: WsConnectionsActive,
             /// Cumulative WebSocket messages sent to peer nodes.

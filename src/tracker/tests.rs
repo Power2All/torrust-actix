@@ -279,18 +279,14 @@ mod tracker_tests {
         assert_eq!(fresh.completed, 2);
         assert_eq!(fresh.seeds_ipv4, 0);
 
-        // A client-supplied `completed` past i64::MAX must not wrap the global counter negative.
+        // A client-supplied `completed` past i64::MAX is capped there: the databases store a
+        // signed 64-bit integer, and the global counter must not wrap negative.
         tracker.set_torrent_completed(hash(5), u64::MAX);
         assert!(tracker.get_stats().completed > 0, "completed counter wrapped negative");
-
-        // Both sides above i64::MAX: converting each separately saturates them to the same
-        // number and reports no change at all, however far apart they really are.
+        assert_eq!(tracker.get_torrent(hash(5)).unwrap().completed, i64::MAX as u64);
         let before = tracker.get_stats().completed;
-        tracker.set_torrent_completed(hash(5), u64::MAX - 1000);
-        assert!(
-            tracker.get_stats().completed < before,
-            "a decrease between two values past i64::MAX must still move the counter down"
-        );
+        tracker.set_torrent_completed(hash(5), i64::MAX as u64 - 1000);
+        assert!(tracker.get_stats().completed < before, "a decrease moves the counter down");
     }
 
     #[tokio::test]

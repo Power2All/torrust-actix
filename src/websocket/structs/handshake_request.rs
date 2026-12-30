@@ -3,7 +3,7 @@ use serde::{
     Serialize
 };
 
-pub const CLUSTER_PROTOCOL_VERSION: u8 = 1;
+pub const CLUSTER_PROTOCOL_VERSION: u8 = 2;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct HandshakeRequest {

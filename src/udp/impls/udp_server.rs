@@ -1,4 +1,5 @@
 use crate::config::enums::cluster_mode::ClusterMode;
+#[cfg(any(windows, target_os = "linux"))]
 use crate::config::enums::udp_receive_method::UdpReceiveMethod;
 use crate::config::structs::ip_range::IpRange;
 use crate::config::structs::udp_trackers_config::UdpTrackersConfig;
@@ -544,7 +545,7 @@ impl UdpServer {
         let prefix = SmallVec::<[u8; crate::udp::udp::SPP_HEADER_SIZE]>::from_slice(prefix);
         let tracker = tracker.clone();
         tokio::spawn(async move {
-            match forward_request(&tracker, ProtocolType::Udp, RequestType::UdpPacket, effective_addr.ip(), effective_addr.port(), payload).await {
+            match forward_request(&tracker, ProtocolType::Udp, RequestType::UdpPacket, effective_addr.ip(), effective_addr.port(), payload, (None, None)).await {
                 Ok(response) if prefix.is_empty() => {
                     Self::send_packet(reply, &remote_addr, &response.payload).await;
                 }
@@ -682,6 +683,10 @@ impl UdpServer {
     /// reply is itself no valid request: two trackers, or a tracker and a UDP proxy in front of
     /// one, sent with a forged source address to each other would answer each other for ever.
     pub async fn handle_packet(remote_addr: SocketAddr, payload: &[u8], tracker: &TorrentTracker, use_payload_ip: bool) -> Option<Response> {
+        // An IPv4 client of a `[::]` socket arrives IPv4-mapped: it is an IPv4 peer, and is sent
+        // IPv4 peers (6 bytes each, as BEP 15 has them on an IPv4 connection). The reply still
+        // goes to the address it came from.
+        let remote_addr = SocketAddr::new(remote_addr.ip().to_canonical(), remote_addr.port());
         // A refused request keeps its reason ("unknown key", "torrent not on whitelist", ...), which
         // all used to go back as "bad request"; only an unparseable one is a bad request.
         let (transaction_id, error) = match Request::from_bytes(payload, MAX_SCRAPE_TORRENTS) {
@@ -693,6 +698,13 @@ impl UdpServer {
                 };
                 match UdpServer::handle_request(request, remote_addr, tracker, use_payload_ip).await {
                     Ok(response) => return Some(response),
+                    // No answer, as to a datagram that does not parse: the source address of a
+                    // request without a valid connection id is unverified, and the error is
+                    // larger than the scrape that draws it. A client reconnects on its timeout.
+                    Err(ServerError::InvalidConnectionId) => {
+                        tracker.update_stats_by_family(remote_addr.ip(), StatsEvent::Udp4InvalidRequest, StatsEvent::Udp6InvalidRequest, 1);
+                        return None;
+                    }
                     Err(e) => {
                         tracker.update_stats_by_family(remote_addr.ip(), StatsEvent::Udp4InvalidRequest, StatsEvent::Udp6InvalidRequest, 1);
                         (tid, e)
@@ -790,14 +802,6 @@ impl UdpServer {
         } else {
             remote_addr
         };
-        if config.whitelist_enabled && !tracker.whitelist.check(InfoHash(request.info_hash.0)) {
-            debug!("[UDP ERROR] Torrent Not Whitelisted");
-            return Err(ServerError::TorrentNotWhitelisted);
-        }
-        if config.blacklist_enabled && tracker.blacklist.check(InfoHash(request.info_hash.0)) {
-            debug!("[UDP ERROR] Torrent Blacklisted");
-            return Err(ServerError::TorrentBlacklisted);
-        }
         // Slice the bytes, not the String: `path` is arbitrary client-supplied UTF-8, and a
         // String slice at a byte offset inside a multi-byte character panics.
         if config.keys_enabled {
@@ -814,6 +818,15 @@ impl UdpServer {
                 debug!("[UDP ERROR] Unknown Key");
                 return Err(ServerError::UnknownKey);
             }
+        }
+        // After the key, as over HTTP: a client without one does not learn what is listed.
+        if config.whitelist_enabled && !tracker.whitelist.check(InfoHash(request.info_hash.0)) {
+            debug!("[UDP ERROR] Torrent Not Whitelisted");
+            return Err(ServerError::TorrentNotWhitelisted);
+        }
+        if config.blacklist_enabled && tracker.blacklist.check(InfoHash(request.info_hash.0)) {
+            debug!("[UDP ERROR] Torrent Blacklisted");
+            return Err(ServerError::TorrentBlacklisted);
         }
         let user_key = if config.users_enabled {
             let path = request.path.as_bytes();

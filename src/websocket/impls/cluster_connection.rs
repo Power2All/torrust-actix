@@ -27,12 +27,18 @@ use log::{
 ///
 /// The HTTP-level `client_request_timeout` stops applying once the connection is upgraded, so
 /// without this a socket that never sends a handshake lives forever and keeps one of the
-/// `cluster_max_connections` slots away from a real slave.
-const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// `cluster_max_connections` slots away from a real slave. A slave sends its handshake at once,
+/// so a short wait also keeps one host from holding every slot by reconnecting.
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Requests already received that are answered by one task. Handing each to a task of its own,
 /// on another thread, cost the master a thread wakeup per request.
 const MAX_BATCH: usize = 64;
+
+/// Batches of one slave being answered at once. Past this the socket is not read, so a slave
+/// that sends without reading the answers is slowed by TCP rather than filling the master's
+/// memory with tasks waiting to send.
+const MAX_BATCHES_IN_FLIGHT: usize = 16;
 
 impl ClusterConnection {
     /// Creates a master-side connection actor for a newly accepted slave WebSocket.
@@ -54,6 +60,7 @@ impl ClusterConnection {
         tokio::pin!(handshake_deadline);
         // A message read while gathering a batch that is not a request; handled next.
         let mut stashed = None;
+        let in_flight = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_BATCHES_IN_FLIGHT));
         loop {
             let message = match stashed.take() {
                 Some(message) => message,
@@ -88,7 +95,8 @@ impl ClusterConnection {
                                 None => break,
                             }
                         }
-                        self.handle_cluster_requests(&session, batch);
+                        let Ok(permit) = in_flight.clone().acquire_owned().await else { break };
+                        self.handle_cluster_requests(&session, batch, permit);
                     }
                 }
                 Some(Ok(AggregatedMessage::Text(text))) => {
@@ -144,9 +152,10 @@ impl ClusterConnection {
 
         let token_valid = crate::security::security::constant_time_eq(&handshake.token, &self.data.config.tracker_config.cluster_token);
         if !token_valid {
+            // Not authenticated: its id is anyone's text, so it is cut short and escaped.
             warn!(
-                "[WEBSOCKET MASTER] Authentication failed for slave: {}",
-                handshake.slave_id
+                "[WEBSOCKET MASTER] Authentication failed for slave: {:?}",
+                handshake.slave_id.chars().take(64).collect::<String>()
             );
             self.data.tracker.update_stats(StatsEvent::WsAuthFailed, 1);
             Self::send(session, &HandshakeResponse::failure("Invalid authentication token".to_string())).await;
@@ -171,11 +180,12 @@ impl ClusterConnection {
 
     /// Answers requests on the request runtime, decoding included, so the connection's own
     /// thread only reads frames.
-    fn handle_cluster_requests(&self, session: &Session, batch: Vec<actix_web::web::Bytes>) {
+    fn handle_cluster_requests(&self, session: &Session, batch: Vec<actix_web::web::Bytes>, permit: tokio::sync::OwnedSemaphorePermit) {
         let tracker = self.data.tracker.clone();
         let encoding = self.encoding.clone();
         let mut session = session.clone();
         self.data.runtime.spawn(async move {
+            let _permit = permit;
             for data in batch {
                 let request: ClusterRequest = match decode(&encoding, &data) {
                     Ok(req) => req,

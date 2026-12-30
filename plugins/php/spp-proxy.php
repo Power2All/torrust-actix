@@ -101,16 +101,17 @@ function spp_run(string $listen, string $tracker): void
         if (@stream_select($read, $write, $except, null) === false) {
             continue;
         }
-        // Each socket is read until it is empty. A failed read or send (the tracker down, a
-        // client gone) is not a reason to stop.
+        // Each socket is read until it is empty, at most 64 datagrams a round so a flood on one
+        // side cannot starve the other. A failed read or send (the tracker down, a client gone)
+        // is not a reason to stop.
         if (in_array($downstream, $read, true)) {
-            while (($data = @stream_socket_recvfrom($downstream, 65535, 0, $peer)) !== false && $data !== '') {
+            for ($i = 0; $i < 64 && ($data = @stream_socket_recvfrom($downstream, 65535, 0, $peer)) !== false && $data !== ''; $i++) {
                 [$clientIp, $clientPort] = spp_split_address($peer);
                 @stream_socket_sendto($upstream, spp_header($clientIp, $clientPort, $proxyIp, $proxyPort) . $data);
             }
         }
         if (in_array($upstream, $read, true)) {
-            while (($data = @stream_socket_recvfrom($upstream, 65535)) !== false && $data !== '') {
+            for ($i = 0; $i < 64 && ($data = @stream_socket_recvfrom($upstream, 65535)) !== false && $data !== ''; $i++) {
                 $reply = spp_parse($data, $ipv4);
                 if ($reply === null) {
                     fwrite(STDERR, "reply without an SPP header: is simple_proxy_protocol on?\n");

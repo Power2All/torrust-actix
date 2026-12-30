@@ -462,6 +462,82 @@ async fn test_generated_config_round_trips() {
     assert_eq!(reparsed.tracker_config.max_rtc_pending_answers, defaults.tracker_config.max_rtc_pending_answers);
     assert_eq!(reparsed.http_server[0].trusted_proxy_ips, defaults.http_server[0].trusted_proxy_ips);
     assert_eq!(reparsed.udp_server[0].proxy_addresses, defaults.udp_server[0].proxy_addresses);
+    assert!(annotated.contains("[[dht_server]]"), "the DHT block must be written out");
+    assert_eq!(reparsed.dht_server, defaults.dht_server);
+    assert!(!reparsed.dht_server[0].enabled, "the DHT bootstrap node is off by default");
+}
+
+#[test]
+fn test_dht_server_blocks_are_optional_partial_and_repeatable() {
+    // Configs from before v4.3.0 have no [[dht_server]]; a block may set only what it changes,
+    // and each block is a node on its own address.
+    let full = Configuration::generate_annotated_config(&Configuration::init());
+    let without = &full[..full.find("# Optional: omit the [[dht_server]] blocks").expect("block written last")];
+    assert!(!without.contains("dht"));
+    let config: Configuration = toml::from_str(without).expect("a config without [[dht_server]] loads");
+    assert!(config.dht_server.is_empty());
+
+    let two = format!("{without}[[dht_server]]\nenabled = true\nbind_address = \"127.0.0.1:6881\"\n\n[[dht_server]]\nenabled = true\nbind_address = \"[::1]:6882\"\npeer_hint_address = \"[2001:db8::1]:6882\"\n");
+    let config: Configuration = toml::from_str(&two).expect("two partial [[dht_server]] blocks load");
+    assert_eq!(config.dht_server.len(), 2);
+    assert_eq!(config.dht_server[0].bind_address, "127.0.0.1:6881");
+    assert_eq!(config.dht_server[1].bind_address, "[::1]:6882");
+    assert_eq!(config.dht_server[0].max_nodes, 2_000);
+    assert_eq!(config.dht_server[0].bootstrap_nodes.len(), 4);
+    assert_eq!(config.dht_server[0].peer_hint_address, "", "the hint is off by default");
+    assert_eq!(config.dht_server[1].peer_hint_one_in, 100);
+    Configuration::validate(config);
+}
+
+#[test]
+#[should_panic(expected = "peer_hint_address is set but the node is not enabled")]
+fn test_validate_refuses_a_hint_to_a_node_that_does_not_run() {
+    let config = common::build_test_config(|c| {
+        c.dht_server[0].peer_hint_address = "198.51.100.1:6881".to_string();
+    });
+    Configuration::validate(config);
+}
+
+#[test]
+#[should_panic(expected = "peer_hint_address must be this node's public address, not 127.0.0.1:6881")]
+fn test_validate_refuses_a_loopback_hint_address() {
+    // Every client given it would connect to itself.
+    let config = common::build_test_config(|c| {
+        c.dht_server[0].enabled = true;
+        c.dht_server[0].peer_hint_address = "127.0.0.1:6881".to_string();
+    });
+    Configuration::validate(config);
+}
+
+#[test]
+#[should_panic(expected = "max_nodes must be 1 to 20000")]
+fn test_validate_caps_dht_max_nodes() {
+    // Every find_node reads the table: a huge one makes the node easy to overload.
+    let config = common::build_test_config(|c| {
+        c.dht_server[0].enabled = true;
+        c.dht_server[0].max_nodes = 20_001;
+    });
+    Configuration::validate(config);
+}
+
+#[test]
+#[should_panic(expected = "peer_hint_address must be this node's public address")]
+fn test_validate_refuses_an_unspecified_hint_address() {
+    let config = common::build_test_config(|c| {
+        c.dht_server[0].enabled = true;
+        c.dht_server[0].peer_hint_address = "0.0.0.0:6881".to_string();
+    });
+    Configuration::validate(config);
+}
+
+#[test]
+#[should_panic(expected = "'dht_server[0].bind_address' has invalid format")]
+fn test_validate_refuses_a_bad_dht_bind_address() {
+    let config = common::build_test_config(|c| {
+        c.dht_server[0].enabled = true;
+        c.dht_server[0].bind_address = "6881".to_string();
+    });
+    Configuration::validate(config);
 }
 
 #[tokio::test]
@@ -662,4 +738,25 @@ fn test_validate_accepts_spp_with_proxy_ranges() {
     let reparsed: Configuration = toml::from_str(&text).unwrap();
     assert_eq!(reparsed.udp_server[0].proxy_addresses, config.udp_server[0].proxy_addresses);
     Configuration::validate(config);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_secret_files_are_created_owner_only() {
+    // config.toml (API key, cluster token, DSN), the self-signed private key and the export
+    // files (passkeys) all go through this.
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::temp_dir().join(format!("torrust-private-{}", std::process::id()));
+    let path = path.to_str().unwrap();
+    torrust_actix::common::common::write_private(path, b"secret").unwrap();
+    let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(std::fs::read(path).unwrap(), b"secret");
+    assert_eq!(mode, 0o600);
+    // An existing file, as an older version left an export: readable by everyone, until now.
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    torrust_actix::common::common::write_private(path, b"new secret").unwrap();
+    let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(std::fs::read(path).unwrap(), b"new secret");
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(mode, 0o600, "an existing file is made owner-only too");
 }

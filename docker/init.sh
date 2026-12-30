@@ -4,7 +4,7 @@ cd /app/torrust-actix/target/release
 
 if [ ! -f "config.toml" ]
 then
-  ./torrust-actix --create-config
+  /usr/local/bin/torrust-actix --create-config
 fi
 
-exec ./torrust-actix
+exec /usr/local/bin/torrust-actix

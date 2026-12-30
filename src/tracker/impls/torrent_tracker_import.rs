@@ -7,7 +7,8 @@ use crate::tracker::structs::user_entry_item::UserEntryItem;
 use crate::tracker::structs::user_id::UserId;
 use log::{
     error,
-    info
+    info,
+    warn
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -39,7 +40,8 @@ impl TorrentTracker {
         let torrents: BTreeMap<InfoHash, Value> = read_json(&args.import_file_torrents, "torrents");
         for (info_hash, value) in torrents {
             let completed = value["completed"].as_u64()
-                .expect("[IMPORT] 'completed' field doesn't exist or is missing!");
+                .expect("[IMPORT] 'completed' field doesn't exist or is missing!")
+                .min(i64::MAX as u64);
             tracker.add_torrent_update(info_hash, TorrentCounts {
                 completed,
                 ..Default::default()
@@ -74,7 +76,11 @@ impl TorrentTracker {
         if config.users_enabled {
             let users: BTreeMap<UserId, UserEntryItem> = read_json(&args.import_file_users, "users");
             for (user_hash, user_entry) in users {
-                tracker.add_user_update(user_hash, user_entry, UpdatesAction::Add);
+                if user_entry.user_id.is_some_and(|id| id > i64::MAX as u64) {
+                    warn!("[IMPORT] Skipping user {user_hash}: its id does not fit the database");
+                    continue;
+                }
+                tracker.add_user_update(user_hash, user_entry.bounded(), UpdatesAction::Add);
             }
             tracker.save_user_updates(Arc::clone(&tracker)).await
                 .expect("[IMPORT] Unable to save users to the database!");

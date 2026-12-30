@@ -5,5 +5,6 @@ pub mod database_structure_config_hash_list;
 pub mod database_structure_config_keys;
 pub mod database_structure_config_torrents;
 pub mod database_structure_config_users;
+pub mod dht_server_config;
 pub mod ip_range;
 pub mod sentry_config;

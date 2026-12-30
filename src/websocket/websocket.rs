@@ -10,7 +10,9 @@ use crate::http::http::{
 };
 use crate::config::enums::cluster_encoding::ClusterEncoding;
 use crate::stats::enums::stats_event::StatsEvent;
+use crate::tracker::structs::info_hash::InfoHash;
 use crate::tracker::structs::torrent_tracker::TorrentTracker;
+use crate::tracker::structs::user_id::UserId;
 use crate::udp::structs::udp_server::UdpServer;
 use crate::websocket::enums::encoding_error::EncodingError;
 use crate::websocket::enums::forward_error::ForwardError;
@@ -106,11 +108,36 @@ fn cluster_failure(request: &ClusterRequest, reason: &str) -> ClusterResponse {
     ClusterResponse::success(request.request_id, bencode_failure(reason))
 }
 
+/// Checks the access key and user key a slave forwarded against the master's own lists, as an
+/// HTTP request to the master would be checked: the slave only checked that they are well formed,
+/// since it may not have the lists loaded, and keys and users added through the master's API never
+/// reach it. Returns the user to credit.
+fn cluster_keys(tracker: &TorrentTracker, request: &ClusterRequest) -> Result<Option<UserId>, ClusterResponse> {
+    let config = &tracker.config.tracker_config;
+    if config.keys_enabled {
+        match request.key {
+            None => return Err(cluster_failure(request, "missing key")),
+            Some(key) if !tracker.check_key(InfoHash(key)) => return Err(cluster_failure(request, "unknown key")),
+            Some(_) => {}
+        }
+    }
+    match request.user {
+        Some(user_key) if config.users_enabled => tracker.check_user_key(UserId(user_key))
+            .map(Some)
+            .ok_or_else(|| cluster_failure(request, "unknown user key")),
+        _ => Ok(None),
+    }
+}
+
 /// Master-side announce processing for a request forwarded by a slave.
 ///
 /// Parses the forwarded query string, applies whitelist/blacklist rules, updates the swarm
 /// and returns the bencoded announce response as a [`ClusterResponse`].
 pub async fn process_announce(tracker: &Arc<TorrentTracker>, request: &ClusterRequest) -> ClusterResponse {
+    let user = match cluster_keys(tracker, request) {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
     let query_map = match cluster_query(request) {
         Ok(map) => map,
         Err(response) => return response,
@@ -126,7 +153,7 @@ pub async fn process_announce(tracker: &Arc<TorrentTracker>, request: &ClusterRe
     if tracker_config.blacklist_enabled && tracker.blacklist.check(announce.info_hash) {
         return cluster_failure(request, "forbidden info_hash");
     }
-    let torrent_entry = match tracker.handle_announce(&announce, None).await {
+    let torrent_entry = match tracker.handle_announce(&announce, user).await {
         Ok(result) => result,
         Err(e) => return cluster_failure(request, &e.to_string()),
     };
@@ -165,6 +192,9 @@ pub async fn process_announce(tracker: &Arc<TorrentTracker>, request: &ClusterRe
 /// Master-side scrape processing for a request forwarded by a slave; returns the bencoded
 /// `files` dictionary as a [`ClusterResponse`].
 pub async fn process_scrape(tracker: &Arc<TorrentTracker>, request: &ClusterRequest) -> ClusterResponse {
+    if let Err(response) = cluster_keys(tracker, request) {
+        return response;
+    }
     let query_map = match cluster_query(request) {
         Ok(map) => map,
         Err(response) => return response,
@@ -173,17 +203,10 @@ pub async fn process_scrape(tracker: &Arc<TorrentTracker>, request: &ClusterRequ
         Ok(result) => result,
         Err(e) => return cluster_failure(request, &e.to_string()),
     };
-    let tracker_config = &tracker.config.tracker_config;
     let data_scrape = tracker.handle_scrape(tracker.clone(), &scrape).await;
     let mut files_map = ben_map!();
     let files_map_mut = files_map.dict_mut().unwrap();
     for (info_hash, counts) in &data_scrape {
-        if tracker_config.whitelist_enabled && !tracker.whitelist.check(*info_hash) {
-            continue;
-        }
-        if tracker_config.blacklist_enabled && tracker.blacklist.check(*info_hash) {
-            continue;
-        }
         files_map_mut.insert(
             Cow::from(info_hash.0.to_vec()),
             ben_map! {
@@ -337,6 +360,7 @@ pub async fn forward_request(
     client_ip: IpAddr,
     client_port: u16,
     payload: Vec<u8>,
+    keys: (Option<InfoHash>, Option<UserId>),
 ) -> Result<ClusterResponse, ForwardError> {
     if SLAVE_CLIENT.link.read().is_none() {
         return Err(ForwardError::NotConnected);
@@ -350,7 +374,9 @@ pub async fn forward_request(
     let sent = match SLAVE_CLIENT.link.read().as_ref() {
         None => Err(ForwardError::NotConnected),
         Some((encoding, sender)) => {
-            let request = ClusterRequest::new(request_id, protocol, request_type, client_ip, client_port, payload);
+            let mut request = ClusterRequest::new(request_id, protocol, request_type, client_ip, client_port, payload);
+            request.key = keys.0.map(|key| key.0);
+            request.user = keys.1.map(|user_key| user_key.0);
             match encode(encoding, &request) {
                 Ok(encoded) => sender.send(encoded).map_err(|_| ForwardError::ConnectionLost),
                 Err(e) => Err(ForwardError::EncodingError(e.to_string())),

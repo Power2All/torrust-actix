@@ -246,9 +246,14 @@ async fn test_udp_announce_requires_valid_connection_id() {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 6881);
 
     // An id the tracker never issued must be refused, or it acts as a UDP reflector.
+    // Not answered either: the source address is unverified.
     let forged = build_announce_packet(0x0123_4567_89ab_cdef, None);
-    let response = UdpServer::handle_packet(addr, &forged, &tracker, false).await.unwrap();
-    assert!(matches!(response, Response::Error(_)), "forged connection id must be rejected");
+    assert!(UdpServer::handle_packet(addr, &forged, &tracker, false).await.is_none(), "forged connection id must be refused without an answer");
+    let mut scrape = 0x0123_4567_89ab_cdef_i64.to_be_bytes().to_vec();
+    scrape.extend_from_slice(&[0, 0, 0, 2, 0, 0, 0, 1]);
+    scrape.extend_from_slice(&[0xAA; 20]);
+    assert!(UdpServer::handle_packet(addr, &scrape, &tracker, false).await.is_none(), "a 36-byte scrape must not draw a 40-byte error to a forged source");
+    assert_eq!(tracker.get_stats().udp4_invalid_request, 2, "still counted");
 
     let issued = UdpServer::get_connection_id(&addr).await;
     let valid = build_announce_packet(issued.0, None);
@@ -269,8 +274,7 @@ async fn test_udp_invalid_requests_get_no_answer() {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 12)), 6881);
     let issued = UdpServer::get_connection_id(&addr).await.0;
 
-    let refused = UdpServer::handle_packet(addr, &build_announce_packet(0x0123_4567_89ab_cdef, None), &tracker, false).await.unwrap();
-    let error_reply = refused.write_to_vec().unwrap();
+    let error_reply = UdpServer::handle_udp_error(torrust_actix::udp::enums::server_error::ServerError::UnknownKey, TransactionId(7)).await.write_to_vec().unwrap();
     let mut unknown_action = issued.to_be_bytes().to_vec();
     unknown_action.extend_from_slice(&[0, 0, 0, 9, 0, 0, 0, 1]);
     let short_announce = build_announce_packet(issued, None)[..60].to_vec();
@@ -517,8 +521,9 @@ fn test_udp_server_answers_every_client_from_its_receive_threads() {
                 forged[..8].copy_from_slice(&u64::from_be_bytes(connection_id).wrapping_add(1).to_be_bytes());
                 forged[8..12].copy_from_slice(&1u32.to_be_bytes());
                 forged.resize(98, 0);
-                udp_exchange(&client, &forged, &mut reply);
-                assert_eq!(reply[..4], 3u32.to_be_bytes(), "a forged connection id must get an error");
+                client.send(&forged).unwrap();
+                client.set_read_timeout(Some(std::time::Duration::from_millis(300))).unwrap();
+                assert!(client.recv(&mut reply).is_err(), "a forged connection id must get no answer");
             });
         }
     });
@@ -632,5 +637,65 @@ async fn test_no_connection_id_looks_like_a_spp_header() {
         let connection_id = UdpServer::get_connection_id(&address).await;
         assert!(!has_spp_magic(&connection_id.0.to_be_bytes()), "connection id {:016x} for {address} starts with the SPP magic", connection_id.0);
         assert!(UdpServer::connection_id_valid(&address, connection_id));
+    }
+}
+
+#[tokio::test]
+async fn test_udp_announce_carries_the_dht_hint_first() {
+    use torrust_actix::tracker::structs::torrent_tracker::TorrentTracker;
+    use torrust_actix::udp::structs::udp_server::UdpServer;
+
+    let config = Arc::new(common::build_test_config(|c| {
+        c.dht_server[0].enabled = true;
+        c.dht_server[0].peer_hint_address = "198.51.100.1:6881".to_string();
+        c.dht_server[0].peer_hint_one_in = 1;
+    }));
+    let tracker = Arc::new(TorrentTracker::new(config, false).await);
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 13)), 6881);
+    let issued = UdpServer::get_connection_id(&addr).await;
+    let response = UdpServer::handle_packet(addr, &build_announce_packet(issued.0, None), &tracker, false).await.unwrap();
+    let Response::AnnounceIpv4(announce) = response else { panic!("{response:?}") };
+    assert_eq!(announce.peers.len(), 1, "the swarm has only the client, which is never sent itself");
+    assert_eq!(announce.peers[0].ip_address, Ipv4Addr::new(198, 51, 100, 1));
+    assert_eq!(announce.peers[0].port.0, 6881);
+    assert_eq!((announce.seeders.0, announce.leechers.0), (0, 1), "the hint is not counted");
+}
+
+#[tokio::test]
+async fn test_udp_ipv4_mapped_client_is_an_ipv4_peer() {
+    // An IPv4 client of a `[::]` socket arrives as ::ffff:a.b.c.d. It must be stored and answered
+    // as IPv4: 18-byte IPv6 peer entries on an IPv4 connection are misread by clients.
+    use torrust_actix::tracker::structs::info_hash::InfoHash;
+    use torrust_actix::tracker::structs::torrent_tracker::TorrentTracker;
+    use torrust_actix::udp::structs::udp_server::UdpServer;
+
+    let tracker = Arc::new(TorrentTracker::new(Arc::new(common::build_test_config(|_| {})), false).await);
+    let mapped = SocketAddr::new(IpAddr::V6(Ipv4Addr::new(192, 0, 2, 20).to_ipv6_mapped()), 6881);
+    // The connect request goes through the same path, so its id is the IPv4 address's.
+    let mut connect = PROTOCOL_IDENTIFIER.to_be_bytes().to_vec();
+    connect.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+    let Some(Response::Connect(connected)) = UdpServer::handle_packet(mapped, &connect, &tracker, false).await else { panic!("connect not answered") };
+    let issued = connected.connection_id;
+    let response = UdpServer::handle_packet(mapped, &build_announce_packet(issued.0, None), &tracker, false).await.unwrap();
+    assert!(matches!(response, Response::AnnounceIpv4(_)), "{response:?}");
+    let torrent = tracker.get_torrent(InfoHash([0xAA; 20])).unwrap();
+    assert_eq!(torrent.peers.values().next().unwrap().peer_addr.ip(), IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20)));
+}
+
+#[tokio::test]
+async fn test_udp_checks_the_key_before_the_whitelist() {
+    // As over HTTP: a client without a key learns nothing about what is listed.
+    use torrust_actix::tracker::structs::torrent_tracker::TorrentTracker;
+    use torrust_actix::udp::structs::udp_server::UdpServer;
+    let config = Arc::new(common::build_test_config(|config| {
+        config.tracker_config.keys_enabled = true;
+        config.tracker_config.whitelist_enabled = true;
+    }));
+    let tracker = Arc::new(TorrentTracker::new(config, false).await);
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 21)), 6881);
+    let issued = UdpServer::get_connection_id(&addr).await;
+    match UdpServer::handle_packet(addr, &build_announce_packet(issued.0, None), &tracker, false).await {
+        Some(Response::Error(error)) => assert_eq!(error.message, "unknown key"),
+        other => panic!("expected an error reply, got {other:?}"),
     }
 }

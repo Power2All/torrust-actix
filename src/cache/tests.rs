@@ -121,6 +121,9 @@ mod cache_tests {
             assert_eq!(user(None, Some("0b6f1c9e")).cache_id().as_deref(), Some("0b6f1c9e"));
             assert_eq!(user(Some(7), Some("0b6f1c9e")).cache_id().as_deref(), Some("0b6f1c9e"));
             assert_eq!(user(None, None).cache_id(), None);
+            // Memcache's text protocol takes a key as it is: no spaces or line breaks.
+            assert_eq!(user(Some(7), Some("x\r\nflush_all")).cache_id().as_deref(), Some("7"));
+            assert_eq!(user(None, Some("a b")).cache_id(), None);
         }
     }
 }

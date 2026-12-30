@@ -1,2 +1,6 @@
 /.idea
 /target
+# Local files: perf profiles, the default SQLite database, backups
+/torrust-profile-*.tar.gz
+/data.db
+*.bak

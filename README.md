@@ -28,13 +28,18 @@ This project originated from Torrust-Tracker code originally developed by Mick v
 * [X] Configurable LZ4/Zstd compression for RTC SDP data (lz4 default, enabled by default)
 * [X] Adding UDP receive method with recvmmsg or io_uring
 * [X] Batched UDP replies with sendmmsg (Linux)
+* [X] DHT bootstrap node (BEP 5), off by default
+* [X] `torrust-actix-top`: a live console monitor with charts, for Windows, Linux and macOS
 
 ## Implemented BEPs
 * [BEP 3](https://www.bittorrent.org/beps/bep_0003.html): The BitTorrent Protocol
+* [BEP 5](https://www.bittorrent.org/beps/bep_0005.html): DHT Protocol (as a bootstrap node)
 * [BEP 7](https://www.bittorrent.org/beps/bep_0007.html): IPv6 Support
 * [BEP 15](https://www.bittorrent.org/beps/bep_0015.html): UDP Tracker Protocol for BitTorrent
 * [BEP 23](https://www.bittorrent.org/beps/bep_0023.html): Tracker Returns Compact Peer Lists
+* [BEP 32](https://www.bittorrent.org/beps/bep_0032.html): IPv6 extension for DHT (as a bootstrap node)
 * [BEP 41](https://www.bittorrent.org/beps/bep_0041.html): UDP Tracker Protocol Extensions
+* [BEP 43](https://www.bittorrent.org/beps/bep_0043.html): Read-only DHT Nodes
 * [BEP 48](https://www.bittorrent.org/beps/bep_0048.html): Tracker Protocol Extension: Scrape
 
 ## Getting Started
@@ -256,6 +261,13 @@ UDP_0_USE_PAYLOAD_IP <true | false>
 UDP_0_SIMPLE_PROXY_PROTOCOL <true | false>
 UDP_0_RECEIVE_METHOD <auto | recvmmsg | io_uring | rio>
 UDP_0_PARSE_QUEUE_SIZE <UINT64>
+
+DHT_0_ENABLED <true | false>
+DHT_0_BIND_ADDRESS <STRING>
+DHT_0_MAX_NODES <UINT64>
+DHT_0_MAX_QUERIES_PER_NETWORK <UINT32>
+DHT_0_PEER_HINT_ADDRESS <STRING>
+DHT_0_PEER_HINT_ONE_IN <UINT32>
 ```
 
 #### Threads and queues
@@ -506,6 +518,116 @@ npm run serve    # serves demo at http://localhost:8080/demo/
 
 ---
 
+## DHT Bootstrap Node
+
+A BitTorrent client joins the DHT through a node it already knows. On a fresh start that is a
+bootstrap node, such as `router.bittorrent.com:6881` or `dht.transmissionbt.com:6881`.
+Torrust-Actix can run one next to the tracker, off by default. Like the tracker listeners, each
+`[[dht_server]]` block is one node on its own IP and port:
+
+```toml
+[[dht_server]]
+enabled = true
+bind_address = "203.0.113.10:6881"   # or "[::]:6881" for IPv4 and IPv6 on every address
+
+[[dht_server]]
+enabled = true
+bind_address = "[2001:db8::10]:6881"
+```
+
+What it does:
+
+* **It answers `ping`, `find_node` and `get_peers`** ([BEP 5](https://www.bittorrent.org/beps/bep_0005.html))
+  with the 8 nodes in its routing table closest to the target, IPv4 in `nodes` and IPv6 in
+  `nodes6` ([BEP 32](https://www.bittorrent.org/beps/bep_0032.html)), and tells each client its
+  public address in the `ip` field.
+* **It stores no peers.** `announce_peer` gets error 203, and `get_peers` answers with nodes, never
+  with peers. The tracker's swarms are not shared with the DHT.
+* **Its routing table only holds nodes that answered one of its own queries,** sent with a random
+  transaction id. It keeps one node per network (an IPv4 /24 or an IPv6 /64), so one host or one
+  cheap IPv6 block cannot fill it, up to `max_nodes`; on `[::]` half of them IPv4 and half IPv6. A
+  node silent for 15 minutes is pinged, and dropped after 20, or replaced by another node of its
+  network. It fills the table from `bootstrap_nodes`, then by asking known nodes for random targets.
+* **Its queries are read-only** ([BEP 43](https://www.bittorrent.org/beps/bep_0043.html)), so
+  other nodes do not add it to their tables or route the DHT's lookups through it. Clients use
+  it when they list it as a bootstrap node, or learn of it from the tracker (below).
+* **It limits what a forged source address can get out of it.** It accepts
+  `max_queries_per_network` packets per network per second, gives the other address family's
+  nodes (BEP 32 `want`) only to a node it knows, and echoes at most 16 bytes of a transaction id.
+  It never answers anything but a query.
+* **Other nodes cannot point it at hosts.** It has at most one query waiting per network outside its
+  table, and pings at most 16 of the nodes one reply names. Nodes on the internet cannot point it at
+  private, loopback, link-local, carrier-grade NAT or reserved addresses.
+
+| Setting | Default | |
+|---------|---------|-|
+| `enabled` | `false` | Run the node. |
+| `bind_address` | `0.0.0.0:6881` | UDP address. Open this port in the firewall. |
+| `bootstrap_nodes` | four public routers | `host:port` of nodes to fill the table from, at startup and whenever it holds fewer than 8 nodes. |
+| `max_nodes` | `2000` | Most nodes in the routing table, at most 20000. Each `find_node` reads the table, so a bigger one costs CPU per query; a bootstrap node needs few. |
+| `max_queries_per_network` | `20` | Packets accepted from one network (IPv4 /24, IPv6 /64) per second. |
+| `peer_hint_address` | `""` (off) | This node's public `ip:port`, for the tracker to tell clients about (below). A private, loopback or other non-public address is refused. |
+| `peer_hint_one_in` | `100` | The tracker tells 1 in this many announce replies. |
+
+**Letting the tracker's clients know.** No tracker reply has a field for DHT nodes, but a peer
+can name its DHT node to another with BEP 5's `PORT` message. With `peer_hint_address` set, the
+tracker puts that address first in the peer list of 1 in `peer_hint_one_in` announce replies, and
+the node also listens for TCP on its `bind_address`. A client connecting there gets a BitTorrent
+handshake with the DHT bit set and a `PORT` message naming the node, and the connection closes.
+A client with DHT on then pings the node and adds it to its routing table, which it keeps across
+restarts. The swarm counts and scrapes are not affected. Open the port for TCP and UDP. The hint
+costs each client that gets it one TCP connection (3 seconds at most, 8 at once per network), so
+it is meant for spreading the word: once the node is known, empty `peer_hint_address` again.
+
+```toml
+[[dht_server]]
+enabled = true
+bind_address = "0.0.0.0:6881"
+peer_hint_address = "203.0.113.10:6881"   # the public address clients reach it on
+```
+
+Clients can also list it themselves as an extra bootstrap node, for example
+`--dht-entry-point=tracker.example.com:6881` in aria2, or libtorrent's `dht_bootstrap_nodes`
+setting (in qBittorrent: Advanced → DHT bootstrap nodes).
+The statistics have `dht_nodes`, `dht_queries_handled`, `dht_bad_request` and
+`dht_rate_limited`. The console prints them as `[STATS DHT] Nodes Q BR RL` while the node runs.
+
+## Console Monitor — torrust-actix-top
+
+`torrust-actix-top` is a second program, built and released next to the tracker, that shows a
+running tracker live in the console, in the style of btop: charts of announces, scrapes,
+connections and errors per second, the tracker process's CPU and memory, and the swarm, totals,
+queues, DHT and cluster numbers. It runs in any terminal, including bash, PowerShell, Command
+Prompt and the macOS Terminal, and redraws when the window is resized.
+
+```bash
+./target/release/torrust-actix-top
+```
+
+Started on the tracker's system with no options, it finds the running trackers itself. It reads
+the API address and key from each tracker's `config.toml`, including `TRACKER__API_KEY` and
+`API_<n>_*` overrides in the tracker's environment. With one tracker running, it opens it; with
+several, it lists them to choose from. It needs an enabled `[[api_server]]`, and it must run as the
+tracker's user (or root) to read the tracker's folder and environment. In Docker, run it inside the
+container: `docker exec -it <container> torrust-actix-top`.
+
+| Option | |
+|--------|-|
+| `-u`, `--url <URL>` | Read this tracker API instead, e.g. `http://203.0.113.10:8080`. Repeatable: with several, it lists them. |
+| `-c`, `--config <PATH>` | Read the API address and key from this `config.toml`. Repeatable. |
+| `-t`, `--token <KEY>` | The API key for `--url`. Default: the `TORRUST_ACTIX_API_KEY` environment variable, which other users cannot see in the process list, unlike the option. |
+| `-r`, `--refresh <MS>` | Milliseconds between updates, 250 to 60000. Default 1000. |
+| `--insecure` | Accept any TLS certificate from a `--url` server. |
+| `--ascii` | Draw with plain ASCII, for a console font without box-drawing characters. |
+
+Keys: `+` and `-` double or halve the interval, `s` (or `Esc`) goes back to the list, `r` rescans
+in the list, and `q` quits. CPU and memory show only for a tracker on the same system. A tracker
+listening on `0.0.0.0` or `[::]` is reached on loopback. A tracker found running on this system has
+its TLS certificate accepted unchecked, because it names the public host, not `127.0.0.1`; one
+given by `--config` or `--url` is checked unless `--insecure` is given. It reads only the
+trackers' folders and environments, a `config.toml` of at most 1 MiB, and answers of at most
+1 MiB. It reads `/stats`, so it works with older trackers too; numbers those do not have read 0.
+
 ## Caching — Redis & Memcache
 
 The tracker can optionally push live torrent peer statistics, and with `users_enabled` the users' totals, to a Redis or Memcache instance after every database sync cycle.  This lets websites and dashboards read seeder/leecher counts and user stats at high speed without querying the SQL database directly.
@@ -670,6 +792,27 @@ GET tracker:u:7
 ---
 
 ### ChangeLog
+
+#### v4.3.0
+* **New: a DHT bootstrap node**, off by default. With a `[[dht_server]]` block (one per IP and port, like the tracker listeners) and `enabled = true` the tracker also runs a BitTorrent DHT node (BEP 5, with BEP 32's IPv6 lists and BEP 43's read-only flag) that new clients can join the DHT through: it answers `ping`, `find_node` and `get_peers` with the closest nodes it knows, refuses `announce_peer`, and stores no peers. Its routing table holds only nodes that answered it, with random transaction ids, one per network (IPv4 /24, IPv6 /64), up to `max_nodes` (default 2000, at most 20000), and fills itself from public DHT routers. Each network gets `max_queries_per_network` packets a second, only a known node gets the other address family's nodes, at most one query of its own waits per unknown network, and nothing but a query is answered. New statistics `dht_nodes`, `dht_queries_handled`, `dht_bad_request` and `dht_rate_limited`, in `/stats`, `/metrics` and as `[STATS DHT]` on the console. New environment variables `DHT_0_ENABLED`, `DHT_0_BIND_ADDRESS`, `DHT_0_MAX_NODES`, `DHT_0_MAX_QUERIES_PER_NETWORK`, `DHT_0_PEER_HINT_ADDRESS` and `DHT_0_PEER_HINT_ONE_IN`. A config without `[[dht_server]]` loads unchanged. With `peer_hint_address` set, the tracker also tells its own clients about the node: it lists the node first among the peers of 1 in `peer_hint_one_in` announce replies, and answers a client connecting there with a BitTorrent handshake and a `PORT` message (BEP 5), which makes a DHT client add the node. See "DHT Bootstrap Node".
+* `docker/build.sh`: builds the image and pushes it to Docker Hub, like `docker/build.bat`, taking the version from `Cargo.toml`. Both now stop at the first failing command, so a failed build no longer pushes the previous image under the new tags.
+* **New: `torrust-actix-top`, a live console monitor.** A second binary, built and released next to the tracker for Windows, Linux and macOS and included in the Docker image, that draws a running tracker's announces, scrapes, connections and errors per second, its process's CPU and memory, and its swarm, queue, DHT and cluster numbers as live charts in any terminal. It finds the trackers running on the same system by itself, reading each one's `config.toml` and environment for the API address and key, opens the only one or lists several to choose from, and reads remote ones with `--url`. The update interval is `--refresh` (and `+`/`-` while it runs), and `--ascii` draws without box-drawing characters. See "Console Monitor". `cargo run` still starts the tracker (`default-run`).
+* Fixed an "unused import" warning when building for macOS and other platforms that have neither io_uring nor RIO.
+* **Security: RtcTorrent seeds could be taken over with their peer id.** Every leecher is sent the seeds' peer ids, and an announce carrying one from another address replaced that seed's SDP offer and collected the answers queued for it, which carry the answering leechers' addresses. The offer is now stored only when the announce is accepted as that peer's (`TorrentPeer::is_same_client`), and the answers go only to that client. An RtcTorrent reply carries at most 10 offers.
+* **Security: no UDP answer to a request with a missing or expired connection id.** The 40-byte error answered a 36-byte scrape from any source address. It is counted as an invalid request, as before; clients reconnect on their timeout.
+* **Security: the cluster master stops reading a slave that does not read its answers,** past 16 batches in flight, instead of taking every request into memory. A cluster connection has 5 seconds (was 30) to send its handshake; a failed one's `slave_id` is logged cut short and escaped. A weak `cluster_token` gets a warning like a weak API key.
+* **The cluster protocol is version 2: the master checks the access key and user key of HTTP announces and scrapes a slave forwards.** The keys are in the URL path, which a slave does not forward, and slaves checked them against their own lists, loaded once at startup: a slave without the keys and users refused every keyed request, a key or user added through the master's API did not work through a slave until it restarted, and forwarded announces never updated user stats. A slave now only checks that the keys are well formed and sends them along, and the master checks them against its own lists and credits the user. Slaves no longer need the keys and users loaded; the master's `keys_enabled` and `users_enabled` decide. **Upgrade the master and its slaves together**; a version 1 slave is refused with "Protocol version mismatch".
+* **One out-of-range number no longer blocks database writes.** A torrent's `completed`, and a user's totals and `updated`, are capped at what every database stores (2^63−1), from the API and from `--import`; the API refuses `active` above 1 and a user id above 2^63−1 with `400`. Such a value used to fail its whole batch of writes at every flush, so nothing queued after it reached the database.
+* **Scrapes report nothing for torrents the whitelist or blacklist refuses,** over HTTP and UDP as the cluster master already did (as zeros, where the master used to leave them out). UDP checks the access key before the whitelist and blacklist, as HTTP does, so a client without a key does not learn what is listed.
+* **IPv4 clients of a `[::]` listener are IPv4 peers.** They arrived as `::ffff:a.b.c.d`, were stored as IPv6 peers and got 18-byte IPv6 entries on an IPv4 UDP connection; the trusted proxy list did not match them either. Their connection ids change once, so they reconnect once.
+* **Memcache: a user uuid with spaces or control characters is not used as a key** (the numeric id is used, or the user is not cached): memcache's text protocol takes keys as they are, so a `\r\n` from the database or an import file added commands.
+* `--create-selfsigned`'s private key and the `--export` files (keys and users hold passkeys) are created owner-only (0600) on Unix, like `config.toml`; an existing file, such as an export left by an older version, is made owner-only when written.
+* `chrono` (unmaintained, RUSTSEC-2026-0543) is replaced by `jiff`. Console timestamps are unchanged, in local time. The certificate API's `loaded_at` ends in `Z` instead of `+00:00`; both are RFC 3339.
+* Sentry no longer receives the query string of a request, where an API client may have put `?token=`.
+* Docker: the binary, `init.sh` and `healthcheck` are in `/usr/local/bin`, owned by root, so the `tracker` user cannot rewrite them; the configuration and the SQLite database stay in `/app/torrust-actix/target/release`. `healthcheck.py` is about half the size. It also checks the DHT listeners now, and its check of a UDP listener on an IPv6 address such as `[::]` works: it always passed, even with the tracker down. An HTTPS listener no longer makes a healthy container unhealthy: the check verified the certificate against `127.0.0.1`, which neither a self-signed certificate nor one for the public name passes.
+* Plugins: the PHP and Lua SPP proxies read at most 64 datagrams a round, so replies keep flowing under load; the Java proxy's reply thread survives a runtime error; the NGINX config waits 2 seconds (was 10) for an answer and allows 64 sessions per client address.
+* RtcTorrent library: Node.js 20 or newer (built-in `fetch` and Web Crypto); dead code, the bencode and hashing fallbacks (which produced wrong info hashes in `calculateInfoHash`), babel, jest (tests run on `node:test`), source maps and two unused dependencies removed. `npm audit` reports nothing.
+* Removed: the stale generated `THIRDPARTY` file, the unused `.github/test_build_release.yml` and `.github/labels.json`, the cargo-bundle files (`ICON_INSTALLATION.md`, `torrust-actix.desktop`, `[package.metadata.bundle]`), the `serde_millis` dependency (the `--export` torrents file no longer has the meaningless `updated` field), and `PeerId`'s unused client-name table. `src/openapi.json` now documents `peer_id` in `/api/torrent` as the 20 raw bytes the API returns.
 
 #### v4.2.26
 * Bumped versions: `actix-web` 4.25.1, `actix-cors` 0.7.5, `log` 0.4.35, `redis` 1.8.6, `sentry`/`sentry-actix` 0.49.6, `sqlx` 0.9.1, `tokio` 1.55.1, `toml` 1.2.3, `rustls` 0.23.49, `utoipa-swagger-ui` 10.0.2, `smallvec` 1.16.7, and the rest of `Cargo.lock`. Breaking ones: `actix-ws` 0.4 → 0.5 (no code changes), `lz4_flex` 0.14 → 1.0 (the size-prepended functions moved to `lz4_flex::block`; same format) and `windows-sys` 0.61 → 0.101. `smallvec` stays on 1.x: 2.0 needs Rust 1.100. rustls 0.23.48 deprecates its *ring* provider (no post-quantum key exchange); the tracker keeps *ring* for now. actix-web's `cookies` feature is off: nothing used it, and its `cookie` 0.16 has RUSTSEC-2026-0594. `parking_lot` 0.12 → 0.13 is the breaking one: it removes `read_recursive()`, which every call site replaced with `read()` (none of them takes the same lock twice), and the `hardware-lock-elision` feature, and needs Rust 1.95, so the minimum Rust version is now 1.95.0. The Docker image builds on `rust:1.99-alpine3.24`.

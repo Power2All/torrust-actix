@@ -75,6 +75,7 @@ fn main() -> std::io::Result<()>
         sentry_options.send_default_pii = config.sentry_config.send_default_pii;
         sentry_options.session_mode = sentry::SessionMode::Request;
         sentry_options.auto_session_tracking = true;
+        sentry_options.before_send = Some(Arc::new(torrust_actix::utils::sentry_tracing::without_query));
         _sentry_guard = sentry::init((config.sentry_config.dsn.clone(), sentry_options));
     }
 
@@ -199,6 +200,42 @@ fn main() -> std::io::Result<()>
                 }
             }
 
+            for dht_config in config.dht_server.iter().filter(|dht| dht.enabled) {
+                // Bound here, so a taken port stops the startup like the other servers' ports.
+                let dht_socket = torrust_actix::dht::dht::bind(&dht_config.bind_address)?;
+                let hint_listener = if dht_config.peer_hint_address.is_empty() {
+                    None
+                } else {
+                    let port = dht_config.peer_hint_address.parse::<SocketAddr>().expect("validated").port();
+                    Some((torrust_actix::dht::dht::bind_tcp(&dht_config.bind_address)?, port))
+                };
+                let dht_config = dht_config.clone();
+                let dht_stats = tracker.stats.clone();
+                let dht_handler = tokio_shutdown.clone();
+                tokio_core.spawn(async move {
+                    tokio::select! {
+                        result = torrust_actix::dht::dht::run(dht_socket, dht_config, dht_stats) => {
+                            if let Err(e) = result { error!("[DHT] Bootstrap node stopped: {e}"); }
+                        }
+                        () = dht_handler.handle() => {
+                            info!("[DHT] Shutting down bootstrap node...");
+                        }
+                    }
+                });
+                // Apart from the node: either one failing leaves the other running.
+                if let Some((listener, port)) = hint_listener {
+                    let hint_handler = tokio_shutdown.clone();
+                    tokio_core.spawn(async move {
+                        tokio::select! {
+                            result = torrust_actix::dht::dht::run_peer_hint(listener, port) => {
+                                if let Err(e) = result { error!("[DHT] Hint peer stopped: {e}"); }
+                            }
+                            () = hint_handler.handle() => {}
+                        }
+                    });
+                }
+            }
+
             // validate_cluster has already rejected an empty cluster_bind_address (master) or
             // cluster_master_address (slave).
             match tracker_config.cluster {
@@ -293,6 +330,13 @@ fn main() -> std::io::Result<()>
                                 stats.udp6_invalid_request, stats.udp6_bad_request,
                                 stats.udp_queue_len, stats.udp_queue_dropped
                             );
+
+                            if tracker_spawn_stats.config.dht_server.iter().any(|dht| dht.enabled) {
+                                info!(
+                                    "[STATS DHT] Nodes:{} Q:{} BR:{} RL:{}",
+                                    stats.dht_nodes, stats.dht_queries_handled, stats.dht_bad_request, stats.dht_rate_limited
+                                );
+                            }
 
                             if tracker_spawn_stats.config.tracker_config.cluster != ClusterMode::standalone {
                                 info!(

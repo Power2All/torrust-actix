@@ -85,22 +85,26 @@ fn build_user(id: &str, key: UserId, stats: (u64, u64, u64, u64, u8), id_uuid: b
         }
         (None, Some(id.to_lowercase()))
     } else {
+        // The databases store it as a signed 64-bit integer.
         match id.parse::<u64>() {
-            Ok(user_id) => (Some(user_id), None),
-            Err(_) => return Err(Box::new(HttpResponse::BadRequest().content_type(ContentType::json()).json(json!({"status": "invalid id"})))),
+            Ok(user_id) if user_id <= MAX_USER_TOTAL => (Some(user_id), None),
+            _ => return Err(Box::new(HttpResponse::BadRequest().content_type(ContentType::json()).json(json!({"status": "invalid id"})))),
         }
     };
+    if active > 1 {
+        return Err(Box::new(HttpResponse::BadRequest().content_type(ContentType::json()).json(json!({"status": "invalid active"}))));
+    }
     Ok((UserId(hash_id(id)), UserEntryItem {
         key,
         user_id,
         user_uuid,
-        uploaded: uploaded.min(MAX_USER_TOTAL),
-        downloaded: downloaded.min(MAX_USER_TOTAL),
+        uploaded,
+        downloaded,
         completed,
         updated,
         active,
         torrents_active: BTreeMap::new(),
-    }))
+    }.bounded()))
 }
 
 /// `GET /api/user/{id}` — returns a user entry as JSON; `{id}` is the user id or UUID.

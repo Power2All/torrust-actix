@@ -16,11 +16,13 @@
 //! - Stand-alone / master / slave cluster mode over WebSockets
 //! - Optional Redis or Memcache caching layer
 //! - Cloudflare Simple Proxy Protocol support for UDP
+//! - A BitTorrent DHT bootstrap node ([BEP 5]), off by default
 //! - Sentry error-tracking integration
 //! - Swagger UI built into the API server
 //! - Configurable LZ4/Zstd in-memory compression for RtcTorrent SDP data
 //!
 //! [BEP 3]: https://www.bittorrent.org/beps/bep_0003.html
+//! [BEP 5]: https://www.bittorrent.org/beps/bep_0005.html
 //! [BEP 7]: https://www.bittorrent.org/beps/bep_0007.html
 //! [BEP 15]: https://www.bittorrent.org/beps/bep_0015.html
 //! [BEP 23]: https://www.bittorrent.org/beps/bep_0023.html
@@ -37,6 +39,10 @@ pub mod common;
 pub mod config;
 /// Async database abstraction (SQLite 3, MySQL, PostgreSQL).
 pub mod database;
+/// BitTorrent DHT bootstrap node ([BEP 5]).
+///
+/// [BEP 5]: https://www.bittorrent.org/beps/bep_0005.html
+pub mod dht;
 /// HTTP/HTTPS BitTorrent tracker protocol implementation.
 pub mod http;
 /// IP validation, request-size limits, and other security helpers.

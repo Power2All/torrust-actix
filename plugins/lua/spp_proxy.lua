@@ -136,10 +136,11 @@ function M.run(listen, tracker)
     local sockets = { downstream, upstream }
     while true do
         local readable = socket.select(sockets, nil)
-        -- Each socket is read until it is empty. A failed read or send (the tracker down, a
-        -- client gone) is not a reason to stop.
+        -- Each socket is read until it is empty, at most 64 datagrams a round so a flood on one
+        -- side cannot starve the other. A failed read or send (the tracker down, a client gone)
+        -- is not a reason to stop.
         if readable[downstream] then
-            while true do
+            for _ = 1, 64 do
                 local data, ip, port = downstream:receivefrom(65535)
                 if not data then
                     break
@@ -148,7 +149,7 @@ function M.run(listen, tracker)
             end
         end
         if readable[upstream] then
-            while true do
+            for _ = 1, 64 do
                 local datagram = upstream:receive(65535)
                 if not datagram then
                     break

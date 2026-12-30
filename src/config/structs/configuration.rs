@@ -2,6 +2,7 @@ use crate::config::structs::api_trackers_config::ApiTrackersConfig;
 use crate::config::structs::cache_config::CacheConfig;
 use crate::config::structs::database_config::DatabaseConfig;
 use crate::config::structs::database_structure_config::DatabaseStructureConfig;
+use crate::config::structs::dht_server_config::DhtServerConfig;
 use crate::config::structs::http_trackers_config::HttpTrackersConfig;
 use crate::config::structs::sentry_config::SentryConfig;
 use crate::config::structs::tracker_config::TrackerConfig;
@@ -50,4 +51,7 @@ pub struct Configuration {
     pub udp_server: Vec<UdpTrackersConfig>,
     /// One or more HTTP/HTTPS API listeners.
     pub api_server: Vec<ApiTrackersConfig>,
+    /// DHT bootstrap nodes, one per block.  Optional: omit the blocks to run none.
+    #[serde(default)]
+    pub dht_server: Vec<DhtServerConfig>,
 }

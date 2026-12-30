@@ -173,7 +173,7 @@ async fn test_rtc_store_and_take_pending_answers() {
     let seeder_id = common::random_peer_id();
     let leecher_id = common::random_peer_id();
     let sdp_answer = "v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\ns=answer\r\n".to_string();
-    let answers = tracker.take_rtc_pending_answers(info_hash, seeder_id);
+    let answers = tracker.take_rtc_pending_answers(info_hash, seeder_id, IpAddr::V4(Ipv4Addr::LOCALHOST), None);
     assert!(answers.is_empty(), "Should start with no pending answers");
     let seeder_peer = common::create_rtc_peer(
         seeder_id,
@@ -185,11 +185,11 @@ async fn test_rtc_store_and_take_pending_answers() {
     tracker.add_torrent_peer(info_hash, seeder_id, seeder_peer, false);
     let stored = tracker.store_rtc_answer(info_hash, seeder_id, leecher_id, &sdp_answer);
     assert!(stored, "store_rtc_answer should succeed when seeder exists");
-    let answers = tracker.take_rtc_pending_answers(info_hash, seeder_id);
+    let answers = tracker.take_rtc_pending_answers(info_hash, seeder_id, IpAddr::V4(Ipv4Addr::LOCALHOST), None);
     assert_eq!(answers.len(), 1, "Should have exactly 1 pending answer");
     assert_eq!(answers[0].0, leecher_id, "Answer should be from the leecher");
     assert_eq!(answers[0].1, sdp_answer, "Answer SDP should match");
-    let answers_again = tracker.take_rtc_pending_answers(info_hash, seeder_id);
+    let answers_again = tracker.take_rtc_pending_answers(info_hash, seeder_id, IpAddr::V4(Ipv4Addr::LOCALHOST), None);
     assert!(answers_again.is_empty(), "Answers should be consumed after take");
 }
 
@@ -215,7 +215,7 @@ async fn test_rtc_multiple_answers_queued() {
             &format!("v=0\r\ns=answer{}\r\n", i),
         );
     }
-    let answers = tracker.take_rtc_pending_answers(info_hash, seeder_id);
+    let answers = tracker.take_rtc_pending_answers(info_hash, seeder_id, IpAddr::V4(Ipv4Addr::LOCALHOST), None);
     assert_eq!(answers.len(), 3, "Should have 3 queued answers");
 }
 
@@ -236,7 +236,7 @@ async fn test_rtc_pending_answers_survive_re_announce() {
     tracker.add_torrent_peer(info_hash, seeder_id, seeder_peer.clone(), false);
     tracker.store_rtc_answer(info_hash, seeder_id, leecher_id, &sdp_answer);
     tracker.add_torrent_peer(info_hash, seeder_id, seeder_peer, false);
-    let answers = tracker.take_rtc_pending_answers(info_hash, seeder_id);
+    let answers = tracker.take_rtc_pending_answers(info_hash, seeder_id, IpAddr::V4(Ipv4Addr::LOCALHOST), None);
     assert_eq!(answers.len(), 1, "Pending answer should survive seeder re-announce");
     assert_eq!(answers[0].1, sdp_answer);
 }
@@ -583,10 +583,10 @@ async fn test_rtc_pending_answers_are_capped() {
     for _ in 0..(CAP * 10) {
         assert!(tracker.store_rtc_answer(info_hash, seeder_id, common::random_peer_id(), "v=0\r\nanswer"));
     }
-    let queued = tracker.take_rtc_pending_answers(info_hash, seeder_id);
+    let queued = tracker.take_rtc_pending_answers(info_hash, seeder_id, IpAddr::V4(Ipv4Addr::LOCALHOST), None);
     assert_eq!(queued.len() as u64, CAP, "pending answers must not grow past the cap");
 
-    assert!(tracker.take_rtc_pending_answers(info_hash, seeder_id).is_empty());
+    assert!(tracker.take_rtc_pending_answers(info_hash, seeder_id, IpAddr::V4(Ipv4Addr::LOCALHOST), None).is_empty());
 }
 
 #[tokio::test]
@@ -609,7 +609,7 @@ async fn test_rtc_pending_answer_replaces_same_peer() {
 
     tracker.store_rtc_answer(info_hash, seeder_id, answerer_id, "first");
     tracker.store_rtc_answer(info_hash, seeder_id, answerer_id, "second");
-    let queued = tracker.take_rtc_pending_answers(info_hash, seeder_id);
+    let queued = tracker.take_rtc_pending_answers(info_hash, seeder_id, IpAddr::V4(Ipv4Addr::LOCALHOST), None);
     assert_eq!(queued.len(), 1, "the same answerer must occupy one slot");
     assert_eq!(queued[0].1, "second", "the newest answer must win");
 }
@@ -696,7 +696,7 @@ async fn test_keys_loaded_from_database_keep_absolute_expiry() {
 async fn test_key_expiry_permanent_and_saturating() {
     use torrust_actix::tracker::structs::torrent_tracker::TorrentTracker;
     // `POST /api/key/{hash}/0` is documented as permanent but stored "now", so the key was dead
-    // on arrival; a huge timeout wrapped, or overflowed chrono and read back as 1970.
+    // on arrival; a huge timeout wrapped, or overflowed the date conversion and read back as 1970.
     let tracker: common::TestTracker = common::create_test_tracker().await;
     assert_eq!(TorrentTracker::key_expiry(0), 0);
     let permanent = common::random_info_hash();
@@ -1050,4 +1050,103 @@ async fn test_a_torrent_refilled_while_it_is_being_dropped_is_kept() {
     let stats = tracker.get_stats();
     assert!(tracker.get_torrent(info_hash).is_none());
     assert_eq!((stats.torrents, stats.seeds, stats.peers), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn test_http_announce_carries_the_dht_hint_first() {
+    use torrust_actix::common::common::parse_query;
+    use torrust_actix::tracker::structs::torrent_tracker::TorrentTracker;
+    let config = std::sync::Arc::new(common::build_test_config(|c| {
+        c.dht_server[0].enabled = true;
+        c.dht_server[0].peer_hint_address = "198.51.100.1:6881".to_string();
+        c.dht_server[0].peer_hint_one_in = 1;
+    }));
+    let tracker = std::sync::Arc::new(TorrentTracker::new(config, false).await);
+    let query = format!("info_hash={}&peer_id={}&port=6881&uploaded=0&downloaded=0&left=10&compact=1&numwant=1", "%AA".repeat(20), "%BB".repeat(20));
+    let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 14));
+    let announce = tracker.validate_announce(ip, parse_query(Some(&query)).unwrap()).await.unwrap();
+    let entry = tracker.handle_announce(&announce, None).await.unwrap();
+    let (key, peers) = torrust_actix::http::http::http_announce_peers(&entry, &announce, ip);
+    assert_eq!(key, "peers");
+    assert_eq!(peers.encode(), b"6:\xc6\x33\x64\x01\x1a\xe1", "198.51.100.1:6881, kept by numwant=1");
+}
+
+#[tokio::test]
+async fn test_scrape_reports_nothing_for_listed_torrents() {
+    // A torrent can be held while the lists refuse it (persisted, or listed after its peers
+    // came): every scrape path reports it as empty, as the cluster master already did.
+    use torrust_actix::common::common::parse_query;
+    use torrust_actix::tracker::structs::torrent_tracker::TorrentTracker;
+    let config = std::sync::Arc::new(common::build_test_config(|c| c.tracker_config.blacklist_enabled = true));
+    let tracker = std::sync::Arc::new(TorrentTracker::new(config, false).await);
+    let (listed, open) = (common::random_info_hash(), common::random_info_hash());
+    for info_hash in [listed, open] {
+        let peer_id = common::random_peer_id();
+        tracker.add_torrent_peer(info_hash, peer_id, common::create_test_peer(peer_id, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 6881), false);
+    }
+    tracker.blacklist.add(listed);
+    let query = format!("info_hash={}&info_hash={}", common::percent_encode(&listed.0), common::percent_encode(&open.0));
+    let scrape = tracker.validate_scrape(parse_query(Some(&query)).unwrap()).await.unwrap();
+    let counts = tracker.handle_scrape(tracker.clone(), &scrape).await;
+    assert_eq!(counts[&listed].total_peers(), 0, "a blacklisted torrent reports nothing");
+    assert_eq!(counts[&open].total_peers(), 1);
+}
+
+#[tokio::test]
+async fn test_the_master_checks_the_keys_a_slave_forwards() {
+    // The keys are in the URL path, which a slave does not forward, and the slave does not check
+    // them: it may not have the lists loaded, and keys and users added through the master's API
+    // never reach it. It sends them along, and the master checks them against its own lists.
+    use std::collections::BTreeMap;
+    use torrust_actix::tracker::structs::torrent_tracker::TorrentTracker;
+    use torrust_actix::tracker::structs::user_entry_item::UserEntryItem;
+    use torrust_actix::tracker::structs::user_id::UserId;
+    use torrust_actix::websocket::enums::protocol_type::ProtocolType;
+    use torrust_actix::websocket::enums::request_type::RequestType;
+    use torrust_actix::websocket::structs::cluster_request::ClusterRequest;
+    use torrust_actix::tracker::structs::info_hash::InfoHash;
+    use torrust_actix::websocket::websocket::{process_announce, process_scrape};
+    let config = std::sync::Arc::new(common::build_test_config(|c| {
+        c.tracker_config.users_enabled = true;
+        c.tracker_config.keys_enabled = true;
+    }));
+    let master = std::sync::Arc::new(TorrentTracker::new(config, false).await);
+    let key = InfoHash([7; 20]);
+    master.add_key(key, 0);
+    let (user_id, user_key) = (UserId([5; 20]), UserId([6; 20]));
+    master.add_user(user_id, UserEntryItem {
+        key: user_key, user_id: Some(5), user_uuid: None, uploaded: 0, downloaded: 0, completed: 0,
+        updated: 0, active: 1, torrents_active: BTreeMap::new(),
+    });
+    let info_hash = common::random_info_hash();
+    let announce = |key: Option<InfoHash>, user: Option<UserId>| {
+        let query = format!("info_hash={}&peer_id={}&port=6881&uploaded=0&downloaded=0&left=10&compact=1",
+            common::percent_encode(&info_hash.0), common::percent_encode(&common::random_peer_id().0));
+        let mut request = ClusterRequest::new(1, ProtocolType::Http, RequestType::Announce, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)), 6881, query.into_bytes());
+        request.key = key.map(|key| key.0);
+        request.user = user.map(|user| user.0);
+        request
+    };
+    let answer = |request: &ClusterRequest, master: &std::sync::Arc<TorrentTracker>| {
+        let master = master.clone();
+        let request = request.clone();
+        async move { String::from_utf8_lossy(&process_announce(&master, &request).await.payload).into_owned() }
+    };
+    assert!(answer(&announce(None, None), &master).await.contains("missing key"));
+    assert!(answer(&announce(Some(InfoHash([8; 20])), None), &master).await.contains("unknown key"));
+    assert!(answer(&announce(Some(key), Some(UserId([9; 20]))), &master).await.contains("unknown user key"));
+    assert!(master.get_torrent(info_hash).is_none(), "a refused announce adds no peer");
+
+    let accepted = answer(&announce(Some(key), Some(user_key)), &master).await;
+    assert!(accepted.contains("interval"), "{accepted}");
+    assert!(master.get_user(user_id).unwrap().torrents_active.contains_key(&info_hash), "the user the key belongs to is credited");
+
+    let scrape = |key: Option<InfoHash>| {
+        let mut request = ClusterRequest::new(2, ProtocolType::Http, RequestType::Scrape, IpAddr::V4(Ipv4Addr::LOCALHOST), 6881,
+            format!("info_hash={}", common::percent_encode(&info_hash.0)).into_bytes());
+        request.key = key.map(|key| key.0);
+        request
+    };
+    assert!(String::from_utf8_lossy(&process_scrape(&master, &scrape(Some(InfoHash([8; 20])))).await.payload).contains("unknown key"));
+    assert!(String::from_utf8_lossy(&process_scrape(&master, &scrape(Some(key))).await.payload).contains("files"));
 }

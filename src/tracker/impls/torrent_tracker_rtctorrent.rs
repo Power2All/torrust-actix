@@ -1,4 +1,5 @@
 use crate::common::structs::compressed_bytes::CompressedBytes;
+use std::net::IpAddr;
 use crate::tracker::enums::snapshot_maps::SnapshotMaps;
 use crate::tracker::structs::announce_entry::AnnounceEntry;
 use crate::tracker::structs::info_hash::InfoHash;
@@ -32,13 +33,15 @@ impl TorrentTracker {
     }
 
     /// Runs `f` on the RTC state of `peer_id`, under the torrent's write lock. `None` when the
-    /// torrent or the peer is not present, or the peer has no RTC state.
-    fn with_rtc_mut<R>(&self, info_hash: InfoHash, peer_id: PeerId, f: impl FnOnce(&mut RtcData) -> R) -> Option<R> {
+    /// torrent or the peer is not present, the peer has no RTC state, or `client` (an address
+    /// and `key`) is given and is not the peer's.
+    fn with_rtc_mut<R>(&self, info_hash: InfoHash, peer_id: PeerId, client: Option<(IpAddr, Option<u32>)>, f: impl FnOnce(&mut RtcData) -> R) -> Option<R> {
         let shard = self.torrents_sharding.shard_for(info_hash).read();
         let mut torrent_entry = shard.get(&info_hash)?.write();
         let extra = torrent_entry.extra.as_deref_mut()?;
         let peer = extra.rtc_seeds.get_mut(&peer_id)
-            .or_else(|| extra.rtc_peers.get_mut(&peer_id))?;
+            .or_else(|| extra.rtc_peers.get_mut(&peer_id))
+            .filter(|peer| client.is_none_or(|(ip, key)| peer.is_same_client(ip, key)))?;
         peer.rtc_data.as_deref_mut().map(f)
     }
 
@@ -52,7 +55,7 @@ impl TorrentTracker {
     /// entry to make room.
     pub fn store_rtc_answer(&self, info_hash: InfoHash, seeder_peer_id: PeerId, answerer_peer_id: PeerId, sdp_answer: &str) -> bool {
         let max_pending = self.config.tracker_config.max_rtc_pending_answers as usize;
-        self.with_rtc_mut(info_hash, seeder_peer_id, |rtc| {
+        self.with_rtc_mut(info_hash, seeder_peer_id, None, |rtc| {
             if let Some(slot) = rtc.pending_answers.iter_mut().find(|(id, _)| *id == answerer_peer_id) {
                 slot.1 = CompressedBytes::compress(sdp_answer);
                 return;
@@ -64,11 +67,13 @@ impl TorrentTracker {
         }).is_some()
     }
 
-    /// Drains and returns all pending SDP answers queued for the given peer, decompressed.
+    /// Drains and returns all pending SDP answers queued for the given peer, decompressed, when
+    /// `ip` and `key` are that peer's client (see `TorrentPeer::is_same_client`): the answers
+    /// carry the answerers' addresses, and every leecher knows the seeders' peer ids.
     ///
     /// Subsequent calls return an empty vector until new answers arrive.
-    pub fn take_rtc_pending_answers(&self, info_hash: InfoHash, peer_id: PeerId) -> Vec<(PeerId, String)> {
-        self.with_rtc_mut(info_hash, peer_id, |rtc| {
+    pub fn take_rtc_pending_answers(&self, info_hash: InfoHash, peer_id: PeerId, ip: IpAddr, key: Option<u32>) -> Vec<(PeerId, String)> {
+        self.with_rtc_mut(info_hash, peer_id, Some((ip, key)), |rtc| {
             std::mem::take(&mut rtc.pending_answers)
                 .into_iter()
                 .map(|(id, cb)| (id, cb.decompress()))
@@ -80,6 +85,6 @@ impl TorrentTracker {
     ///
     /// Returns `false` when the peer is not present or has no RTC state.
     pub fn update_rtc_sdp_offer(&self, info_hash: InfoHash, peer_id: PeerId, sdp_offer: &str) -> bool {
-        self.with_rtc_mut(info_hash, peer_id, |rtc| rtc.sdp_offer = Some(CompressedBytes::compress(sdp_offer))).is_some()
+        self.with_rtc_mut(info_hash, peer_id, None, |rtc| rtc.sdp_offer = Some(CompressedBytes::compress(sdp_offer))).is_some()
     }
 }

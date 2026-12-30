@@ -77,21 +77,25 @@ jobs:
       - name: Strip binary
         shell: bash
         run: |
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            "${{ matrix.strip_command }}" target/release/torrust-actix.exe
-          else
-            "${{ matrix.strip_command }}" target/release/torrust-actix
-          fi
+          for binary in torrust-actix torrust-actix-top; do
+            if [ "${{ runner.os }}" = "Windows" ]; then
+              "${{ matrix.strip_command }}" "target/release/${binary}.exe"
+            else
+              "${{ matrix.strip_command }}" "target/release/${binary}"
+            fi
+          done
 
       - name: Rename binary with version
         shell: bash
         run: |
           VERSION="${{ needs.get_version.outputs.version }}"
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            cp target/release/torrust-actix.exe "torrust-actix-${VERSION}-windows.exe"
-          else
-            cp target/release/torrust-actix "torrust-actix-${VERSION}-${{ matrix.binary_name }}${{ matrix.binary_ext }}"
-          fi
+          for binary in torrust-actix torrust-actix-top; do
+            if [ "${{ runner.os }}" = "Windows" ]; then
+              cp "target/release/${binary}.exe" "${binary}-${VERSION}-windows.exe"
+            else
+              cp "target/release/${binary}" "${binary}-${VERSION}-${{ matrix.binary_name }}${{ matrix.binary_ext }}"
+            fi
+          done
 
       - name: Upload artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

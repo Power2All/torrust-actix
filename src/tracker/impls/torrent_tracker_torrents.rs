@@ -97,6 +97,8 @@ impl TorrentTracker {
     /// sharing that shard.
     pub fn set_torrent_completed(&self, info_hash: InfoHash, completed: u64) -> (TorrentCounts, bool)
     {
+        // What the databases store: a larger count fails the whole batch of writes it is in.
+        let completed = completed.min(i64::MAX as u64);
         let shard = self.torrents_sharding.shard_for(info_hash);
         let mut lock = shard.write();
         match lock.entry(info_hash) {

@@ -5,17 +5,17 @@ use log::{
     info
 };
 use serde::Serialize;
-use std::fs;
 use std::process::exit;
 use std::sync::Arc;
 
-/// Serialises `value` as JSON into `path`, panicking when that fails.
+/// Serialises `value` as JSON into `path`, owner-only (keys and users hold passkeys), panicking
+/// when that fails.
 fn write_json(path: &str, value: &impl Serialize, what: &str)
 {
     info!("[EXPORT] Exporting {what} to file {path}");
     let data = serde_json::to_vec(value)
         .unwrap_or_else(|_| panic!("[EXPORT] Failed to serialize {what}"));
-    if let Err(error) = fs::write(path, data) {
+    if let Err(error) = crate::common::common::write_private(path, &data) {
         error!("[EXPORT] The {what} file {path} could not be generated!");
         panic!("[EXPORT] {error}")
     }
